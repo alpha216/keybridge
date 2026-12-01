@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let config = Config.load()
     private let server = Server()
     private let caps = CapsRemap()
+    private let updater = Updater()
     private lazy var input = InputController(server: server, caps: caps, config: config)
     private lazy var clipboard = ClipboardSync { [weak self] text in self?.server.send(Msg.clip, Array(text.utf8)) }
     private var item: NSStatusItem!
@@ -80,6 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = clipboard                 // start from the current contents
         every(0.5) { [weak self] in self?.clipboard.poll() }
         every(1) { [weak self] in self?.heartbeat() }
+        updater.onChange = { [weak self] in self?.refresh() }
+        updater.check()
+        every(6 * 3600) { [weak self] in self?.updater.check() }
+        LoginItem.enableOnFirstRun()
 
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.willSleepNotification,
@@ -114,7 +119,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func refresh() {
-        item.button?.title = !input.running ? "⌨︎!" : input.remote ? "⌨︎→" : server.peer != nil ? "⌨︎●" : "⌨︎"
+        let state = !input.running ? "⌨︎!" : input.remote ? "⌨︎→" : server.peer != nil ? "⌨︎●" : "⌨︎"
+        item.button?.title = state + (updater.isAvailable ? "↑" : "")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -143,6 +149,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             i.state = n == config.edge ? .on : .off
             menu.addItem(i)
         }
+        menu.addItem(.separator())
+        info("버전: \(Updater.installed)")
+        switch updater.state {
+        case .available(let v): action("업데이트 있음: \(v) 받기...", #selector(openUpdate))
+        case .checking: info("업데이트 확인 중")
+        case .current: action("최신 버전입니다. 다시 확인", #selector(checkUpdate))
+        case .failed: action("업데이트를 확인하지 못했습니다. 다시 확인", #selector(checkUpdate))
+        case .unknown: action("업데이트 확인", #selector(checkUpdate))
+        }
+        let login = NSMenuItem(title: "로그인할 때 자동으로 실행", action: #selector(toggleLogin), keyEquivalent: "")
+        login.target = self
+        login.state = LoginItem.isOn ? .on : .off
+        menu.addItem(login)
+        if LoginItem.needsApproval { action("시스템 설정에서 자동 실행 허용하기...", #selector(openLoginSettings)) }
         menu.addItem(.separator())
         action("권한 설정 열기", #selector(openPrivacy))
         action("종료", #selector(quit))
@@ -186,11 +206,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
+    @objc private func checkUpdate() { updater.check() }
+
+    @objc private func openUpdate() { NSWorkspace.shared.open(Updater.page) }
+
+    @objc private func openLoginSettings() { LoginItem.openSettings() }
+
+    @objc private func toggleLogin() {
+        guard let problem = LoginItem.set(!LoginItem.isOn) else { return }
+        let a = NSAlert()
+        a.messageText = "자동 실행을 바꾸지 못했습니다."
+        a.informativeText = problem
+        a.runModal()
+    }
+
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = KBCrypto.selfTest()
+    let ok = [KBCrypto.selfTest(), Updater.selfTest()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }

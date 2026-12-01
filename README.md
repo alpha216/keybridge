@@ -2,19 +2,30 @@
 
 맥북의 키보드와 마우스로 같은 네트워크의 Windows PC를 조작합니다. 맥 단축키를 Windows 단축키로 바꾸고 텍스트 클립보드를 공유합니다.
 
-**상태:** Windows 쪽은 빌드와 테스트를 마쳤습니다. 맥 쪽은 아직 실제 맥에서 컴파일하거나 실행해 보지 않았습니다.
+**상태:** Windows 쪽은 빌드와 테스트를 마쳤습니다. 맥 쪽은 실제 맥에서 빌드하고 Windows로 넘어가는 것까지 확인했습니다.
 
 ## 맥 (서버)
 
 ```bash
 xcode-select --install   # 처음 한 번
-bash mac/build.sh
-open mac/build/KeyBridge.app
+bash mac/install.sh      # 빌드해서 /Applications에 설치하고 실행
 ```
 
 1. 시스템 설정 > 개인정보 보호 및 보안에서 **손쉬운 사용**과 **입력 모니터링**을 허용합니다.
 2. 메뉴 막대의 ⌨︎ 를 눌러 주소와 페어링 코드를 확인합니다. `⌨︎!` 이면 권한이 없는 것입니다. 허용한 뒤에도 그대로면 앱을 다시 실행하세요.
 3. 다시 빌드하면 서명이 바뀌어 권한 목록에서 지우고 다시 허용해야 할 수 있습니다.
+
+4. `/Applications`에서 처음 실행하면 로그인할 때 자동으로 켜지도록 등록됩니다. 메뉴 막대에서 끌 수 있습니다.
+
+### 업데이트
+
+시작할 때와 6시간마다 GitHub의 최신 릴리스를 확인합니다. 새 버전이 있으면 아이콘에 `↑`가 붙고 메뉴에서 릴리스 페이지를 열 수 있습니다. 자동으로 설치하지는 않습니다. `git pull` 후 `bash mac/install.sh`를 다시 실행하세요.
+
+새 버전을 낼 때는 [mac/VERSION](mac/VERSION)을 올려 푸시한 뒤 같은 번호로 릴리스를 만듭니다.
+
+```bash
+gh release create "v$(cat mac/VERSION)" --target main --generate-notes
+```
 
 ## Windows (클라이언트)
 
