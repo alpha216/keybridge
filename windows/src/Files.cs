@@ -321,6 +321,52 @@ namespace KeyBridge
         }
     }
 
+    // Whole messages both ways. Close may be called from any thread, Dispose only by the one that receives.
+    public interface IFrames : IDisposable
+    {
+        void Send(byte[] m);
+        byte[] Receive();
+        void Close();
+    }
+
+    public sealed class TcpFrames : IFrames
+    {
+        readonly TcpClient tcp;
+        readonly SecureChannel channel;
+        TcpFrames(TcpClient t, SecureChannel c) { tcp = t; channel = c; }
+
+        public static IFrames Dial(string host, int port, Credentials credentials, byte[] token)
+        {
+            TcpClient c = new TcpClient();
+            SecureChannel ch = null;
+            try
+            {
+                IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new IOException("timeout");
+                c.EndConnect(ar);
+                c.NoDelay = true;
+                c.ReceiveTimeout = 5000;
+                c.SendTimeout = 60000;
+                ch = SecureChannel.Connect(c.GetStream(), credentials);
+                ch.Send(Msg.Make(Msg.FileHello, Msg.U8(Msg.Version), token));
+                if (ch.Receive()[0] != Msg.FileOk) throw new IOException("refused");
+                c.ReceiveTimeout = 0;                // idle most of the time; closed with the control connection
+                return new TcpFrames(c, ch);
+            }
+            catch (Exception)
+            {
+                c.Close();
+                if (ch != null) ch.Dispose();
+                throw;
+            }
+        }
+
+        public void Send(byte[] m) { channel.Send(m); }
+        public byte[] Receive() { return channel.Receive(); }
+        public void Close() { tcp.Close(); }
+        public void Dispose() { tcp.Close(); channel.Dispose(); }      // closing also unblocks a sender, which Dispose waits for
+    }
+
     // The second connection to the Mac, for files only, so that a large one never delays the pointer.
     public sealed class FileLink
     {
@@ -331,12 +377,9 @@ namespace KeyBridge
         }
 
         readonly object gate = new object();
-        readonly string host, root;
-        readonly Credentials credentials;
-        readonly int port;
-        readonly byte[] token;
-        TcpClient tcp;
-        SecureChannel channel;
+        readonly string root;
+        readonly Func<IFrames> dial;
+        IFrames channel;
         Job job;
         uint nextId = 1;
         bool receiving, dropIncoming;
@@ -350,10 +393,7 @@ namespace KeyBridge
         public Action<string[]> Received = delegate { };
         public Action<string> Notice = delegate { };
 
-        public FileLink(string host, int port, Credentials credentials, byte[] token, string root)
-        {
-            this.host = host; this.port = port; this.credentials = credentials; this.token = token; this.root = root;
-        }
+        public FileLink(Func<IFrames> dial, string root) { this.dial = dial; this.root = root; }
 
         public bool Ready { get { lock (gate) return channel != null; } }
 
@@ -379,7 +419,7 @@ namespace KeyBridge
         public void Stop()
         {
             stop = true;
-            lock (gate) { if (job != null) job.Stopped = true; if (tcp != null) tcp.Close(); }
+            lock (gate) { if (job != null) job.Stopped = true; if (channel != null) channel.Close(); }
         }
 
         void Loop()
@@ -396,22 +436,11 @@ namespace KeyBridge
         void RunOnce()
         {
             FileReceiver receiver = new FileReceiver(root);
-            TcpClient c = new TcpClient();
-            SecureChannel ch = null;
+            IFrames ch = null;
             try
             {
-                lock (gate) { if (stop) return; tcp = c; }
-                IAsyncResult ar = c.BeginConnect(host, port, null, null);
-                if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new IOException("timeout");
-                c.EndConnect(ar);
-                c.NoDelay = true;
-                c.ReceiveTimeout = 5000;
-                c.SendTimeout = 60000;
-                ch = SecureChannel.Connect(c.GetStream(), credentials);
-                ch.Send(Msg.Make(Msg.FileHello, Msg.U8(Msg.Version), token));
-                if (ch.Receive()[0] != Msg.FileOk) throw new IOException("refused");
-                c.ReceiveTimeout = 0;                // idle most of the time; Client stops it with the control connection
-                lock (gate) channel = ch;
+                ch = dial();
+                lock (gate) { if (stop) return; channel = ch; }
                 Changed();
                 FileReceiver.Clean(root);
                 while (!stop) Handle(ch, receiver, ch.Receive());
@@ -420,16 +449,15 @@ namespace KeyBridge
             {
                 lock (gate)
                 {
-                    channel = null; tcp = null; receiving = false;
+                    channel = null; receiving = false;
                     if (job != null) job.Stopped = true;
                 }
                 receiver.Reset();
-                c.Close();                           // also unblocks a sender, which Dispose waits for
                 if (ch != null) ch.Dispose();
             }
         }
 
-        void Handle(SecureChannel ch, FileReceiver receiver, byte[] m)
+        void Handle(IFrames ch, FileReceiver receiver, byte[] m)
         {
             if (m.Length < 5) return;
             if (m[0] == Msg.FileStop)
@@ -480,7 +508,7 @@ namespace KeyBridge
             }
         }
 
-        void StopIncoming(SecureChannel ch, FileReceiver receiver, uint id, byte reason)
+        void StopIncoming(IFrames ch, FileReceiver receiver, uint id, byte reason)
         {
             receiver.Reset();
             lock (gate) receiving = false;
@@ -492,7 +520,7 @@ namespace KeyBridge
         public bool Send(string[] paths, Action<bool> done)
         {
             Job j = new Job();
-            SecureChannel ch;
+            IFrames ch;
             lock (gate)
             {
                 ch = channel;
@@ -511,7 +539,7 @@ namespace KeyBridge
 
         readonly object sending = new object();          // one transfer at a time, in order
 
-        void Work(SecureChannel ch, Job j, string[] paths, Action<bool> done)
+        void Work(IFrames ch, Job j, string[] paths, Action<bool> done)
         {
             bool lost = false;
             byte reason = 0;
@@ -546,7 +574,7 @@ namespace KeyBridge
         // From the tray menu.
         public void Cancel()
         {
-            SecureChannel ch = null;
+            IFrames ch = null;
             uint id = 0;
             lock (gate)
             {

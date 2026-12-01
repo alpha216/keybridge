@@ -493,25 +493,39 @@ static class Tests
         string exe = Path.Combine(work, "app.exe");
         byte[] fresh = Encoding.ASCII.GetBytes("new program");
         string good = ToHex(Kdf.Sha256(fresh)) + "  KeyBridge.exe\n", sums = good, asked = "";
-        Func<string, byte[]> get = delegate(string url) { asked = url; return url.EndsWith("SHA256SUMS") ? Encoding.ASCII.GetBytes(sums) : fresh; };
+        Func<string, byte[]> get = delegate(string url) { asked = url; return url.EndsWith("SHA256SUMS") ? Encoding.ASCII.GetBytes(sums) : url.EndsWith(".sig") ? new byte[0] : fresh; };
         Func<string, string> ver = delegate { return "0.6.0"; };
+        bool signed = true;
+        Func<byte[], byte[], bool> sig = delegate { return signed; };
         File.WriteAllText(exe, "old program");
-        Eq("older refused", "더 새로운 버전이 아닙니다", Reason(delegate { Updater.Install("0.4.0", exe, "0.5.0", get, ver); }));
-        sums = "";
-        Eq("no checksum refused", "릴리스에 검사값이 없습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+        Eq("older refused", "더 새로운 버전이 아닙니다", Reason(delegate { Updater.Install("0.4.0", exe, "0.5.0", get, ver, sig); }));
+        signed = false; sums = good;
+        Eq("unsigned refused", "릴리스 서명이 올바르지 않습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver, sig); }));
+        signed = true; sums = "";
+        Eq("no checksum refused", "릴리스에 검사값이 없습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver, sig); }));
         sums = hex + "  KeyBridge.exe";
-        Eq("damaged refused", "받은 파일이 손상됐습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+        Eq("damaged refused", "받은 파일이 손상됐습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver, sig); }));
         sums = good;
-        Eq("wrong version refused", "받은 프로그램의 버전이 다릅니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, delegate { return "0.5.0"; }); }));
+        Eq("wrong version refused", "받은 프로그램의 버전이 다릅니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, delegate { return "0.5.0"; }, sig); }));
         Eq("still the old program", "old program", File.ReadAllText(exe));
         Eq("nothing left behind", false, File.Exists(exe + ".new"));
         using (new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))   // as if running
-            Eq("installed", "ok", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+            Eq("installed", "ok", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver, sig); }));
         Eq("url", "https://github.com/alpha216/keybridge/releases/download/v0.6.0/KeyBridge.exe", asked);
         Eq("now the new program", "new program", File.ReadAllText(exe));
-        Eq("the old one is kept until the restart", "old program", File.ReadAllText(exe + ".old"));
+        string[] olds = Directory.GetFiles(work, "app.exe.old*");
+        Eq("the old one is kept until the restart", "old program", olds.Length == 1 ? File.ReadAllText(olds[0]) : "none");
         Updater.CleanUp(exe);
-        Eq("then removed", false, File.Exists(exe + ".old"));
+        Eq("then removed", 0, Directory.GetFiles(work, "app.exe.old*").Length);
+        using (RSACryptoServiceProvider rsa = new RSACryptoServiceProvider(2048))
+        {
+            rsa.PersistKeyInCsp = false;
+            byte[] list = Encoding.ASCII.GetBytes("list"), s = rsa.SignData(list, "SHA256");
+            Eq("signature", true, Updater.Verify(rsa.ToXmlString(false), list, s));
+            Eq("other data", false, Updater.Verify(rsa.ToXmlString(false), Encoding.ASCII.GetBytes("lisT"), s));
+            Eq("other signer", false, Updater.Signed(list, s));
+            Eq("empty signature", false, Updater.Verify(rsa.ToXmlString(false), list, new byte[0]));
+        }
         Eq("reads a program's version", Updater.Installed, Updater.FileVersion(System.Reflection.Assembly.GetExecutingAssembly().Location));
     }
 
@@ -698,6 +712,154 @@ static class Tests
         l.Stop();
     }
 
+    // Plays the agent on the user pipe.
+    static void PipeTests(string work)
+    {
+        System.Security.Principal.SecurityIdentifier me = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+        string status = null, clip = null, version = null;
+        string[] got = null;
+        int left = 0;
+        AgentLink link = new AgentLink(Path.Combine(work, "relay"));
+        link.Status = delegate(string s) { status = s; };
+        link.ClipReceived = delegate(string s) { clip = s; };
+        link.AgentVersion = delegate(string s) { version = s; };
+        link.LeftWindows = delegate { left++; };
+        link.FilesConnecting = delegate(FileLink l) { l.Received = delegate(string[] p) { got = p; }; };
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(PipeNames.User, me))
+        {
+            bool second = false;
+            try { FramedPipe.Listen(PipeNames.User, me).Dispose(); } catch (Exception) { second = true; }
+            Eq("the name cannot be shared", true, second);
+            link.Start();
+            server.WaitForConnection();
+            using (FramedPipe p = new FramedPipe(server))
+            {
+                p.Send(PipeMsg.Version, "9.9.9");
+                p.Send(PipeMsg.Status, "연결됨: 맥");
+                p.Send(PipeMsg.Clip, "안녕");
+                p.Send(PipeMsg.Left, "");
+                Wait("agent messages", delegate { return version == "9.9.9" && status == "연결됨: 맥" && clip == "안녕" && left == 1; });
+                link.SendClip("트레이에서");
+                byte[] m = p.Receive();
+                Eq("clipboard to the agent", "C트레이에서", (char)m[0] + FramedPipe.Text(m));
+                link.Update();
+                Eq("update request", PipeMsg.Update, p.Receive()[0]);
+
+                Eq("no files yet", false, link.Files.Ready);
+                p.Send(PipeMsg.FilesOpen, "");
+                Wait("files open", delegate { return link.Files.Ready; });
+                foreach (byte[] f in new byte[][] { Offer(3, 1), Entry("r.txt", 3), Msg.Make(Msg.FileData, Msg.U32(9), Encoding.ASCII.GetBytes("abc")), Msg.Make(Msg.FileEnd, Msg.U32(9)) })
+                    p.SendBulk(PipeMsg.File, f);
+                Wait("file from the Mac", delegate { return got != null; });
+                Eq("its content", "abc", File.ReadAllText(got[0]));
+                string src = Path.Combine(work, "relay-src");
+                File.WriteAllBytes(src, new byte[3000000]);
+                link.Files.Send(new string[] { src }, delegate { });
+                FileReceiver r = new FileReceiver(Path.Combine(work, "relay-mac"));
+                FileReceiver.Event e = FileReceiver.Event.None;
+                while (e != FileReceiver.Event.Finished)
+                {
+                    m = p.Receive();
+                    Eq("only file messages", true, m[0] == PipeMsg.File && m[1] >= Msg.FileOffer && m[1] <= Msg.FileStop);
+                    e = r.Handle(FramedPipe.Body(m));
+                }
+                Eq("file to the Mac", 3000000L, new FileInfo(r.Result[0]).Length);
+                p.Send(PipeMsg.FilesClosed, "");
+                Wait("files closed", delegate { return !link.Files.Ready; });
+            }
+        }
+        Wait("notices that the agent is gone", delegate { return status == "서비스에 연결하는 중"; });
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(PipeNames.User, me))
+        {
+            server.WaitForConnection();
+            using (FramedPipe p = new FramedPipe(server))
+            {
+                p.Send(PipeMsg.Status, "다시");
+                Wait("comes back", delegate { return status == "다시"; });
+            }
+        }
+        link.Stop();
+
+        // A reader that does nothing must not hold up the sender of short messages.
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen("KeyBridge.Test", me))
+        using (FramedPipe c = FramedPipe.Dial("KeyBridge.Test", 2000))
+        {
+            server.WaitForConnection();
+            using (FramedPipe p = new FramedPipe(server))
+            {
+                System.Diagnostics.Stopwatch w = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 5000; i++) p.Send(PipeMsg.Clip, new byte[1000]);
+                Eq("never blocks", true, w.ElapsedMilliseconds < 2000);
+            }
+        }
+    }
+
+    // The real service, after KeyBridge.exe --install --local. Plays the Mac and an administrator.
+    static void ServiceTests()
+    {
+        using (System.ServiceProcess.ServiceController c = new System.ServiceProcess.ServiceController("KeyBridge"))
+            Eq("service runs", System.ServiceProcess.ServiceControllerStatus.Running, c.Status);
+        Eq("console session", true, AgentProcess.ActiveSession() >= 0);
+        System.Security.AccessControl.DirectorySecurity ds = Directory.GetAccessControl(Installer.DataDir);
+        Eq("data inherits nothing", true, ds.AreAccessRulesProtected);
+        foreach (System.Security.AccessControl.FileSystemAccessRule r in ds.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier)))
+            Eq("data only for SYSTEM and administrators: " + r.IdentityReference, true, r.IdentityReference.Value == "S-1-5-18" || r.IdentityReference.Value == "S-1-5-32-544");
+
+        TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        byte[] key = new byte[32];
+        key[0] = 42;
+        string number = null, status = "";
+        using (FramedPipe admin = FramedPipe.Dial(PipeNames.Admin, 15000))
+        {
+            Thread reader = new Thread(delegate ()
+            {
+                byte[] m;
+                while ((m = admin.Receive()) != null)
+                {
+                    if (m[0] == PipeMsg.Number && m.Length > 1) number = FramedPipe.Text(m);
+                    if (m[0] == PipeMsg.Status) status = FramedPipe.Text(m);
+                }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+            admin.Send(PipeMsg.Connect, "127.0.0.1\n" + ((IPEndPoint)l.LocalEndpoint).Port + "\n1");
+            byte[] id = new byte[16];
+            using (TcpClient t = l.AcceptTcpClient())
+            {
+                string mine;
+                SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out mine);
+                Buffer.BlockCopy(s.Receive(), 2, id, 0, 16);
+                Wait("number reaches the administrator", delegate { return number == Pairing.Pretty(mine); });
+                s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+                Wait("waits for the administrator", delegate { return status.Contains("확인을 눌러"); });
+                admin.Send(PipeMsg.Confirm, "");
+                using (TcpClient t2 = l.AcceptTcpClient())
+                {
+                    SecureChannel ch = SecureChannel.Accept(t2.GetStream(), delegate(byte[] i) { return ToHex(i) == ToHex(id) ? key : null; });
+                    Eq("agent connects", Msg.Hello, ch.Receive()[0]);
+                    ch.Send(Msg.Make(Msg.HelloOk, Msg.U8(1), Msg.U8(0), new byte[16]));
+                    Wait("connected", delegate { return status.StartsWith("연결됨"); });
+                    ch.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(32768)));
+                    ch.Send(Msg.Make(Msg.Move, Msg.U16(200), Msg.U16(50)));
+                    Thread.Sleep(1000);
+                    Injector inj = new Injector();
+                    Console.WriteLine("cursor seen from this session (" + System.Diagnostics.Process.GetCurrentProcess().SessionId + "): " + inj.Position());
+                    ch.Send(Msg.Make(Msg.Leave));
+                    ch.Send(Msg.Make(Msg.Ping));
+                }
+            }
+        }
+        string file = Path.Combine(Installer.DataDir, "settings.txt");
+        Eq("key stored encrypted", true, File.ReadAllText(file).Contains("key=") && !File.ReadAllText(file).Contains(Convert.ToBase64String(key)));
+        l.Stop();
+
+        // An ordinary program gets no further than the user pipe, and cannot pretend to be the administrator there.
+        System.Diagnostics.ProcessStartInfo a = new System.Diagnostics.ProcessStartInfo(Installer.Exe, "--agent");
+        a.UseShellExecute = false;
+        using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(a)) { p.WaitForExit(10000); Eq("agent refuses to run as a user", 5, p.HasExited ? p.ExitCode : -1); }
+    }
+
     static void NetworkTests(KeyMap map)
     {
         const string code = "ABCDEFGHIJKLMNOPQRST";
@@ -792,10 +954,16 @@ static class Tests
         Console.OutputEncoding = Encoding.UTF8;
         SetProcessDpiAwarenessContext((IntPtr)(-4));
         KeyMap map = KeyMap.Parse(File.ReadAllText(args[0], Encoding.UTF8));
+        if (args.Length > 1 && args[1] == "service")
+        {
+            ServiceTests();
+            Console.WriteLine(passed + " passed, " + failed + " failed");
+            return failed == 0 ? 0 : 1;
+        }
         CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");

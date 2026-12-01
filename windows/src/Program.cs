@@ -19,10 +19,7 @@ namespace KeyBridge
         public int Port = 24900;
         public double Speed = 1.0;
 
-        public static string Dir
-        {
-            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KeyBridge"); }
-        }
+        public static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "KeyBridge");
         static string FilePath { get { return Path.Combine(Dir, "settings.txt"); } }
 
         public static Settings Load()
@@ -86,8 +83,12 @@ namespace KeyBridge
         readonly TextBox host = new TextBox(), port = new TextBox(), speed = new TextBox();
         readonly Settings s;
 
-        public SettingsForm(Settings settings)
+        readonly bool keep;
+
+        // keep false: the caller passes the settings on instead.
+        public SettingsForm(Settings settings, bool keep)
         {
+            this.keep = keep;
             s = settings;
             Text = "KeyBridge 설정";
             Font = new Font("Malgun Gothic", 10f);
@@ -128,7 +129,7 @@ namespace KeyBridge
             s.Host = host.Text.Trim();
             s.Port = int.Parse(port.Text);
             s.Speed = double.Parse(speed.Text, CultureInfo.InvariantCulture);
-            s.Save();
+            if (keep) s.Save();
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -185,13 +186,14 @@ namespace KeyBridge
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ToolStripMenuItem status = new ToolStripMenuItem("시작하는 중");
         readonly ToolStripMenuItem fileStatus = new ToolStripMenuItem();
-        readonly ToolStripMenuItem update = new ToolStripMenuItem();
+        readonly ToolStripMenuItem update = new ToolStripMenuItem(), service = new ToolStripMenuItem();
         readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
         string newVersion;
         bool updating;
         readonly uint excludeFormat = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         Settings settings = Settings.Load();
-        Client client;
+        Client client;                           // without the service
+        AgentLink agent;                         // with it
         NumberForm numberForm;
         string lastClip;
         string[] pendingFiles, lastFiles;        // copied here and not sent yet; received from the Mac
@@ -207,18 +209,21 @@ namespace KeyBridge
             status.Enabled = false;
             menu.Items.Add(status);
             fileStatus.Visible = false;
-            fileStatus.Click += delegate { FileLink l = client == null ? null : client.Files; if (l != null) l.Cancel(); };
+            fileStatus.Click += delegate { FileLink l = CurrentFiles; if (l != null) l.Cancel(); };
             menu.Items.Add(fileStatus);
             update.Text = "버전 " + Updater.Installed + ", 업데이트 확인";
-            update.Click += delegate { if (newVersion == null) CheckUpdate(true); else InstallUpdate(); };
+            update.Click += delegate { if (newVersion == null) CheckUpdate(true); else if (agent != null) { agent.Update(); Balloon("업데이트하는 중입니다. 잠시 뒤 다시 시작됩니다."); } else InstallUpdate(); };
             menu.Items.Add(update);
             updateTimer.Interval = 6 * 3600 * 1000;
             updateTimer.Tick += delegate { CheckUpdate(false); };
             updateTimer.Start();
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("설정...", null, delegate { OpenSettings(); });
-            menu.Items.Add("키 매핑 편집", null, delegate { Process.Start("notepad.exe", "\"" + MapPath + "\""); });
-            menu.Items.Add("키 매핑 다시 읽기", null, delegate { if (client != null) client.SetMap(LoadMap()); else LoadMap(); });
+            menu.Items.Add("설정...", null, delegate { if (Installer.Installed) Elevate("--settings"); else OpenSettings(); });
+            service.Text = Installer.Installed ? "팝업과 잠금 화면 지원 제거..." : "팝업과 잠금 화면에서도 사용...";
+            service.Click += delegate { ToggleService(); };
+            menu.Items.Add(service);
+            menu.Items.Add("키 매핑 편집", null, delegate { EditMap(); });
+            menu.Items.Add("키 매핑 다시 읽기", null, delegate { if (agent != null) agent.ReloadKeys(); else if (client != null) client.SetMap(LoadMap()); else LoadMap(); });
             menu.Items.Add("종료", null, delegate { Application.Exit(); });
             tray.Icon = SystemIcons.Application;
             tray.Text = "KeyBridge";
@@ -230,23 +235,18 @@ namespace KeyBridge
             BeginInvoke((Action)delegate
             {
                 CheckUpdate(false);
-                if (settings.Host.Length == 0 || settings.Credentials() == null) OpenSettings();
+                if (Installer.Installed) UseAgent();
+                else if (settings.Host.Length == 0 || settings.Credentials() == null) OpenSettings();
                 else Connect(false);
             });
         }
 
         protected override void SetVisibleCore(bool value) { base.SetVisibleCore(false); }
 
-        static string DefaultMap()
-        {
-            using (Stream s = typeof(TrayApp).Assembly.GetManifestResourceStream("keymap.txt"))
-            using (StreamReader r = new StreamReader(s, Encoding.UTF8)) return r.ReadToEnd();
-        }
-
         KeyMap LoadMap()
         {
             Directory.CreateDirectory(Settings.Dir);
-            if (!File.Exists(MapPath)) File.WriteAllText(MapPath, DefaultMap(), Encoding.UTF8);
+            if (!File.Exists(MapPath)) File.WriteAllText(MapPath, KeyMap.Default(), Encoding.UTF8);
             KeyMap m = KeyMap.Parse(File.ReadAllText(MapPath, Encoding.UTF8));
             if (m.Errors.Count > 0) MessageBox.Show(string.Join("\n", m.Errors.ToArray()), "키 매핑 오류 (해당 줄은 무시됨)");
             return m;
@@ -254,7 +254,7 @@ namespace KeyBridge
 
         void OpenSettings()
         {
-            using (SettingsForm f = new SettingsForm(settings))
+            using (SettingsForm f = new SettingsForm(settings, true))
                 if (f.ShowDialog() == DialogResult.OK) Connect(true);
         }
 
@@ -295,15 +295,9 @@ namespace KeyBridge
             c.Touchpad = new Touchpad();
             c.Status = delegate(string s) { Ui(delegate { if (client == c) SetStatus(s); }); };
             c.ClipReceived = delegate(string s) { Ui(delegate { SetClip(s); }); };
-            c.FileRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyBridge", "Received");
+            c.FileRoot = FileRoot;
             c.LeftWindows = delegate { Ui(delegate { if (client == c) SendFiles(); }); };
-            c.FilesConnecting = delegate(FileLink l)
-            {
-                l.Changed = delegate { Ui(delegate { if (client == c) ShowFiles(); }); };
-                l.Started = delegate { seqAtOffer = (int)GetClipboardSequenceNumber(); };
-                l.Received = delegate(string[] paths) { Ui(delegate { if (client == c) SetFiles(paths); }); };
-                l.Notice = delegate(string s) { Ui(delegate { Balloon(s); }); };
-            };
+            c.FilesConnecting = delegate(FileLink l) { Wire(l, delegate { return client == c; }); };
             c.Start(settings.Host, settings.Port, settings.Credentials(), asked);
         }
 
@@ -350,7 +344,7 @@ namespace KeyBridge
             ThreadPool.QueueUserWorkItem(delegate
             {
                 string problem = null;
-                try { Updater.Install(version, exe, Updater.Installed, Updater.Download, Updater.FileVersion); }
+                try { Updater.Install(version, exe, Updater.Installed, Updater.Download, Updater.FileVersion, Updater.Signed); }
                 catch (Exception e) { problem = e.Message; }
                 Ui(delegate
                 {
@@ -383,9 +377,74 @@ namespace KeyBridge
             base.WndProc(ref m);
         }
 
+        static string FileRoot
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyBridge", "Received"); }
+        }
+
+        FileLink CurrentFiles { get { return agent != null ? agent.Files : client == null ? null : client.Files; } }
+
+        void Wire(FileLink l, Func<bool> mine)
+        {
+            l.Changed = delegate { Ui(delegate { if (mine()) ShowFiles(); }); };
+            l.Started = delegate { seqAtOffer = (int)GetClipboardSequenceNumber(); };
+            l.Received = delegate(string[] paths) { Ui(delegate { if (mine()) SetFiles(paths); }); };
+            l.Notice = delegate(string s) { Ui(delegate { Balloon(s); }); };
+        }
+
+        // The service does the rest; this program keeps the clipboard and the files.
+        void UseAgent()
+        {
+            AgentLink a = new AgentLink(FileRoot);
+            agent = a;
+            a.Status = delegate(string s) { Ui(delegate { SetStatus(s); if (s.StartsWith("업데이트")) Balloon(s); }); };
+            a.ClipReceived = delegate(string s) { Ui(delegate { SetClip(s); }); };
+            a.LeftWindows = delegate { Ui(SendFiles); };
+            a.AgentVersion = delegate(string v) { if (v != Updater.Installed) Ui(Restart); };
+            a.FilesConnecting = delegate(FileLink l) { Wire(l, delegate { return agent == a; }); };
+            a.Start();
+        }
+
+        void Restart()
+        {
+            Process.Start(File.Exists(Installer.Exe) && Installer.Installed ? Installer.Exe : Application.ExecutablePath, "--updated");
+            Application.Exit();
+        }
+
+        // Asks Windows for an administrator's consent.
+        static Process Elevate(string args)
+        {
+            ProcessStartInfo i = new ProcessStartInfo(Installer.Installed ? Installer.Exe : Application.ExecutablePath, args);
+            i.Verb = "runas";
+            i.UseShellExecute = true;
+            try { return Process.Start(i); }
+            catch (System.ComponentModel.Win32Exception) { return null; }      // declined
+        }
+
+        void ToggleService()
+        {
+            bool remove = Installer.Installed;
+            string question = remove ? "팝업과 잠금 화면 지원을 제거할까요? 맥과 다시 연결해야 합니다."
+                : "UAC 창과 잠금 화면에서도 맥으로 조작할 수 있게 Windows 서비스를 설치합니다.\n\n연결된 맥이 이 PC의 관리자 승인과 잠금 해제를 할 수 있게 됩니다. 맥을 믿을 수 있을 때만 사용하세요.\n\n설치 뒤 맥과 다시 연결합니다. 계속할까요?";
+            if (MessageBox.Show(question, "KeyBridge", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            Process p = Elevate(remove ? "--uninstall" : "--install");
+            if (p == null) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                p.WaitForExit();
+                if (p.ExitCode == 0) Ui(Restart);
+            });
+        }
+
+        void EditMap()
+        {
+            if (agent == null) { Process.Start("notepad.exe", "\"" + MapPath + "\""); return; }
+            Elevate("--keymap");
+        }
+
         void ShowFiles()
         {
-            FileLink l = client.Files;
+            FileLink l = CurrentFiles;
             string s = l == null ? null : l.Status;
             fileStatus.Visible = s != null;
             if (s != null) fileStatus.Text = s + " (누르면 취소)";
@@ -397,7 +456,7 @@ namespace KeyBridge
         {
             string[] paths = pendingFiles;
             uint seq = pendingSeq;
-            FileLink l = client.Files;
+            FileLink l = CurrentFiles;
             if (paths == null || l == null) return;
             bool started = l.Send(paths, delegate(bool lost)
             {
@@ -436,7 +495,7 @@ namespace KeyBridge
         void ClipChanged()
         {
             pendingFiles = null;
-            if (client == null || IsClipboardFormatAvailable(excludeFormat)) return;   // password managers opt out
+            if ((client == null && agent == null) || IsClipboardFormatAvailable(excludeFormat)) return;   // password managers opt out
             try
             {
                 if (Clipboard.ContainsFileDropList())
@@ -451,7 +510,7 @@ namespace KeyBridge
                 string t = Lf(Clipboard.GetText());
                 if (t.Length == 0 || t == lastClip) return;
                 lastClip = t;
-                client.SendClip(t);
+                if (agent != null) agent.SendClip(t); else client.SendClip(t);
             }
             catch (ExternalException) { }
         }
@@ -461,6 +520,7 @@ namespace KeyBridge
             RemoveClipboardFormatListener(Handle);
             tray.Visible = false;
             if (client != null) client.Stop();
+            if (agent != null) agent.Stop();
         }
     }
 
@@ -469,7 +529,17 @@ namespace KeyBridge
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
 
         [STAThread]
-        static void Main(string[] args)
+        static int Main(string[] args)
+        {
+            string mode = args.Length > 0 ? args[0] : "";
+            if (mode == "--service") { System.ServiceProcess.ServiceBase.Run(new Service()); return 0; }
+            if (mode == "--agent") return Agent.Go();
+            if (mode == "--install" || mode == "--uninstall" || mode == "--settings" || mode == "--keymap") return AdminUi.Run(args);
+            Tray(args);
+            return 0;
+        }
+
+        static void Tray(string[] args)
         {
             bool first;
             using (Mutex mutex = new Mutex(true, "KeyBridge.Client", out first))

@@ -100,7 +100,8 @@ namespace KeyBridge
         public Action<string> Status = delegate { };
         public Action<string> ClipReceived = delegate { };
         public double MouseSpeed = 1.0;
-        public string FileRoot;                          // null: no file sharing
+        public string FileRoot;                          // null: no file sharing here
+        public Action<Func<IFrames>> FileDial;           // instead: someone else carries the files; null ends it
         public Action<FileLink> FilesConnecting = delegate { };
         public Action LeftWindows = delegate { };        // the pointer went to the Mac; called while locked
         FileLink files;
@@ -230,6 +231,7 @@ namespace KeyBridge
             TcpClient c = new TcpClient();
             SecureChannel ch = null;
             FileLink link = null;
+            bool dialed = false;
             try
             {
                 lock (gate) { if (stop) return; tcp = c; }
@@ -245,14 +247,19 @@ namespace KeyBridge
                 if (ok[0] != Msg.HelloOk || ok[1] != Msg.Version) throw new IOException("버전이 다릅니다");
                 paired = true;
                 lock (gate) channel = ch;
-                if (FileRoot != null && ok.Length >= 19 && (ok[2] & Msg.CanShareFiles) != 0)
+                if ((FileRoot != null || FileDial != null) && ok.Length >= 19 && (ok[2] & Msg.CanShareFiles) != 0)
                 {
                     byte[] token = new byte[16];
                     Buffer.BlockCopy(ok, 3, token, 0, 16);
-                    link = new FileLink(host, port, credentials, token, FileRoot);
-                    FilesConnecting(link);
-                    lock (gate) files = link;
-                    link.Start();
+                    Func<IFrames> dial = delegate { return TcpFrames.Dial(host, port, credentials, token); };
+                    if (FileDial != null) { FileDial(dial); dialed = true; }
+                    else
+                    {
+                        link = new FileLink(dial, FileRoot);
+                        FilesConnecting(link);
+                        lock (gate) files = link;
+                        link.Start();
+                    }
                 }
                 Status("연결됨: " + host);
                 lock (gate) touching = padOpen = Touchpad != null && Touchpad.Open();
@@ -264,6 +271,7 @@ namespace KeyBridge
             {
                 lock (gate) { channel = null; tcp = null; active = false; mapper.ReleaseAll(); files = null; touching = padOpen = false; touch.Clear(); if (Touchpad != null) Touchpad.Close(); }
                 if (link != null) link.Stop();
+                if (dialed) FileDial(null);
                 c.Close();
                 if (ch != null) ch.Dispose();
             }
@@ -405,7 +413,7 @@ namespace KeyBridge
 
         public Action Locked = delegate { };
 
-        static void SendOne(INPUT i) { SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT))); }
+        static void SendOne(INPUT i) { InputDesktop.Attach(); SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT))); }
 
         public static void SendKey(ushort vk, ushort scan, uint flags)
         {
@@ -452,10 +460,11 @@ namespace KeyBridge
             if (h != 0) SendMouse(0, 0, h, 0x1000);
         }
 
-        public Point Position() { POINT p; GetCursorPos(out p); return new Point(p.x, p.y); }
+        public Point Position() { InputDesktop.Attach(); POINT p; GetCursorPos(out p); return new Point(p.x, p.y); }
 
         public void MoveTo(Point p)
         {
+            InputDesktop.Attach();
             int vx = GetSystemMetrics(76), vy = GetSystemMetrics(77), w = GetSystemMetrics(78), h = GetSystemMetrics(79);
             int nx = (int)(((long)(p.X - vx) * 65536 + w - 1) / w), ny = (int)(((long)(p.Y - vy) * 65536 + h - 1) / h);
             SendMouse(nx, ny, 0, 1u | 0x8000u | 0x4000u);
@@ -482,6 +491,7 @@ namespace KeyBridge
 
         public string ForegroundExe()
         {
+            InputDesktop.Attach();
             uint pid;
             GetWindowThreadProcessId(GetForegroundWindow(), out pid);
             IntPtr h = OpenProcess(0x1000, false, pid);

@@ -102,6 +102,13 @@ namespace KeyBridge
 
         static int Id(Mods m, int mac) { return ((int)m << 16) | mac; }
 
+        // The one built into the program.
+        public static string Default()
+        {
+            using (System.IO.Stream s = typeof(KeyMap).Assembly.GetManifestResourceStream("keymap.txt"))
+            using (System.IO.StreamReader r = new System.IO.StreamReader(s, System.Text.Encoding.UTF8)) return r.ReadToEnd();
+        }
+
         public static KeyMap Parse(string text)
         {
             KeyMap map = new KeyMap();

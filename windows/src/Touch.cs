@@ -138,6 +138,7 @@ namespace KeyBridge
         public bool Open()
         {
             Close();
+            InputDesktop.Attach();
             if (!LayoutOk) return false;
             // Missing before Windows 11 24H2, so it cannot be imported directly.
             IntPtr f = GetProcAddress(GetModuleHandle("user32.dll"), "CreateSyntheticPointerDevice2");
@@ -152,6 +153,7 @@ namespace KeyBridge
         public bool Inject(TouchContact[] frame, uint time)
         {
             if (device == IntPtr.Zero) return false;
+            InputDesktop.Attach();
             TYPE_INFO[] t = new TYPE_INFO[frame.Length];
             for (int i = 0; i < t.Length; i++)
             {

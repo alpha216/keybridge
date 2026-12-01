@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
-set REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll
+set REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll /r:System.ServiceProcess.dll
 if not exist bin mkdir bin
 for /f %%v in (..\mac\VERSION) do set VERSION=%%v
 echo [assembly: System.Reflection.AssemblyVersion("%VERSION%.0")]> bin\Version.cs
