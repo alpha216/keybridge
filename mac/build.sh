@@ -15,6 +15,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>KeyBridge</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>NSDesktopFolderUsageDescription</key><string>복사한 파일을 Windows PC로 보냅니다.</string>
+<key>NSDocumentsFolderUsageDescription</key><string>복사한 파일을 Windows PC로 보냅니다.</string>
+<key>NSDownloadsFolderUsageDescription</key><string>복사한 파일을 Windows PC로 보냅니다.</string>
+<key>NSRemovableVolumesUsageDescription</key><string>복사한 파일을 Windows PC로 보냅니다.</string>
+<key>NSNetworkVolumesUsageDescription</key><string>복사한 파일을 Windows PC로 보냅니다.</string>
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>같은 네트워크의 Windows PC와 키보드, 마우스, 클립보드를 공유합니다.</string>
 </dict></plist>

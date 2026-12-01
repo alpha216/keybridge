@@ -31,15 +31,26 @@ final class ClipboardSync {
     private let board = NSPasteboard.general
     private var count = NSPasteboard.general.changeCount
     private let send: (String) -> Void
+    private let filesAvailable: () -> Bool
+    private var files: (urls: [URL], count: Int)?      // copied, not sent yet
     private static let privateTypes = ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"]
 
-    init(send: @escaping (String) -> Void) { self.send = send }
+    init(filesAvailable: @escaping () -> Bool, send: @escaping (String) -> Void) {
+        self.filesAvailable = filesAvailable
+        self.send = send
+    }
 
     func poll() {
         guard board.changeCount != count else { return }
         count = board.changeCount
+        files = nil
         let types = (board.types ?? []).map { $0.rawValue }
         if types.contains(where: { ClipboardSync.privateTypes.contains($0) }) { return }   // password managers
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: options) as? [URL], !urls.isEmpty {
+            files = (urls, count)
+            if filesAvailable() { return }            // otherwise the names still go over as text
+        }
         if let s = board.string(forType: .string), !s.isEmpty, s.utf8.count <= 1024 * 1024 { send(s) }
     }
 
@@ -47,6 +58,26 @@ final class ClipboardSync {
         board.clearContents()
         board.setString(text, forType: .string)
         count = board.changeCount
+        files = nil
+    }
+
+    var changeCount: Int { board.changeCount }
+
+    // Each copy is handed out once.
+    func takeFiles() -> (urls: [URL], count: Int)? {
+        poll()
+        defer { files = nil }
+        return files
+    }
+
+    // After the connection broke, unless something else was copied since.
+    func giveBack(_ f: (urls: [URL], count: Int)) { if board.changeCount == f.count { files = f } }
+
+    func receive(_ urls: [URL]) {
+        board.clearContents()
+        board.writeObjects(urls as [NSURL])
+        count = board.changeCount
+        files = nil
     }
 }
 
@@ -56,7 +87,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let caps = CapsRemap()
     private let updater = Updater()
     private lazy var input = InputController(server: server, caps: caps, config: config)
-    private lazy var clipboard = ClipboardSync { [weak self] text in self?.server.send(Msg.clip, Array(text.utf8)) }
+    private lazy var clipboard = ClipboardSync(filesAvailable: { [weak self] in self?.files.available ?? false },
+                                               send: { [weak self] text in self?.server.send(Msg.clip, Array(text.utf8)) })
+    private let files = FileShare(root: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("KeyBridge/Received"))
+    private var boardAtOffer = 0
     private var item: NSStatusItem!
     private var signals: [DispatchSourceSignal] = []
 
@@ -68,12 +103,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
 
         server.onChange = { [weak self] in self?.refresh() }
-        server.onDisconnect = { [weak self] in self?.input.leave() }
+        server.onDisconnect = { [weak self] in
+            self?.input.leave()
+            self?.files.detach()
+        }
         server.onMessage = { [weak self] type, body in
             if type == Msg.ret { self?.input.returned(body) }
             if type == Msg.clip { self?.clipboard.receive(String(decoding: body, as: UTF8.self)) }
         }
         input.onChange = { [weak self] in self?.refresh() }
+        server.onFiles = { [weak self] channel in self?.files.attach(channel) }
+        files.onChange = { [weak self] in self?.refresh() }
+        files.onStarted = { [weak self] in self?.boardAtOffer = self?.clipboard.changeCount ?? 0 }
+        files.onReceived = { [weak self] urls in
+            // Something newer was copied while the files were on their way: leave it alone.
+            if let self = self, self.clipboard.changeCount == self.boardAtOffer { self.clipboard.receive(urls) }
+        }
+        input.onEnter = { [weak self] in DispatchQueue.main.async { self?.sendFiles() } }   // not inside the event tap
         server.start(port: config.port, code: config.code)
 
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -111,6 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(t, forMode: .common)
     }
 
+    private func sendFiles() {
+        guard files.available, let copied = clipboard.takeFiles() else { return }
+        files.send(copied.urls) { [weak self] outcome in
+            if outcome == .lost { self?.clipboard.giveBack(copied) }
+        }
+    }
+
     private func heartbeat() {
         if !input.running, input.start() { refresh() }
         guard let peer = server.peer else { return }
@@ -120,7 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refresh() {
         let state = !input.running ? "⌨︎!" : input.remote ? "⌨︎→" : server.peer != nil ? "⌨︎●" : "⌨︎"
-        item.button?.title = state + (updater.isAvailable ? "↑" : "")
+        item.button?.title = state + (files.busy ? "⇅" : "") + (updater.isAvailable ? "↑" : "")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -134,6 +187,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !input.running { info("손쉬운 사용과 입력 모니터링 권한이 필요합니다") }
         if let p = server.problem { info(p) }
         info(server.peer.map { "연결됨: \($0.name)" } ?? "Windows 연결을 기다리는 중")
+        if let s = files.status { action("\(s) (누르면 취소)", #selector(cancelFiles)) }
+        else if let m = files.message { info(m) }
         info("주소: \(ProcessInfo.processInfo.hostName)")
         for a in addresses() { info("주소: \(a)") }
         info("포트: \(config.port)")
@@ -206,6 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
+    @objc private func cancelFiles() { files.cancel() }
+
     @objc private func checkUpdate() { updater.check() }
 
     @objc private func openUpdate() { NSWorkspace.shared.open(Updater.page) }
@@ -224,7 +281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = [KBCrypto.selfTest(), Updater.selfTest()].allSatisfy { $0 }
+    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }

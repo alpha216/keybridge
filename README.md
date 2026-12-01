@@ -1,6 +1,6 @@
 # KeyBridge
 
-맥북의 키보드와 마우스로 같은 네트워크의 Windows PC를 조작합니다. 맥 단축키를 Windows 단축키로 바꾸고 텍스트 클립보드를 공유합니다.
+맥북의 키보드와 마우스로 같은 네트워크의 Windows PC를 조작합니다. 맥 단축키를 Windows 단축키로 바꾸고 텍스트 클립보드와 파일을 공유합니다.
 
 **상태:** Windows 쪽은 빌드와 테스트를 마쳤습니다. 맥 쪽은 실제 맥에서 빌드하고 Windows로 넘어가는 것까지 확인했습니다.
 
@@ -41,6 +41,7 @@ gh release create "v$(cat mac/VERSION)" --target main --generate-notes
 - 맥 화면 오른쪽 끝으로 마우스를 밀면 Windows로 넘어갑니다. 위치는 메뉴 막대에서 바꿉니다.
 - `⌃⌥⌘→` Windows로, `⌃⌥⌘←` 또는 `⌃⌥⌘Esc` 맥으로.
 - Caps Lock을 짧게 누르면 한/영, 0.4초 이상 누르면 Caps Lock. 한/영은 Windows에서 한국어 입력기가 선택되어 있을 때만 동작합니다.
+- 파일이나 폴더를 복사하고 화면을 넘어가면 전송이 시작됩니다. 다 받으면 붙여넣을 수 있습니다(Windows는 알림을 띄웁니다). 진행률과 취소는 메뉴 막대와 트레이 메뉴에 있습니다.
 - 키 매핑은 트레이 메뉴의 "키 매핑 편집"에서 바꿉니다. 기본값은 [windows/keymap.txt](windows/keymap.txt)입니다.
 
 ## 설계
@@ -49,6 +50,7 @@ gh release create "v$(cat mac/VERSION)" --target main --generate-notes
 - Windows가 맥의 TCP 24900 포트로 접속합니다.
 - 임시 P-256 키 교환에 100비트 페어링 코드를 섞어 키를 만들고 AES-256-GCM으로 암호화합니다. 코드가 다르면 연결되지 않습니다.
 - Windows를 조작하는 동안만 맥의 Caps Lock을 F18로 바꾸고, 돌아오거나 종료하면 되돌립니다. 강제 종료했다면 앱을 다시 실행하거나 재부팅하면 풀립니다.
+- 파일은 별도 연결로 보내 커서가 끊기지 않습니다. 받은 파일은 맥 `~/Library/Caches/KeyBridge/Received`, Windows `%LOCALAPPDATA%\KeyBridge\Received`에 두고 7일 뒤 지웁니다. 양쪽 모두 0.3.0 이상이어야 합니다.
 - 연결이 끊기면 눌린 키를 모두 떼고 맥으로 돌아옵니다.
 
 ## 한계
@@ -57,7 +59,8 @@ gh release create "v$(cat mac/VERSION)" --target main --generate-notes
 - Windows의 관리자 권한 창, UAC, 잠금 화면에는 입력할 수 없습니다.
 - 맥에서 암호 입력 칸에 포커스가 있으면 macOS가 키 가로채기를 막아 키가 Windows로 가지 않습니다.
 - 트랙패드 여러 손가락 제스처와 미디어 키는 맥에서 동작합니다.
-- 파일 드래그와 이미지 복사는 지원하지 않습니다.
+- 파일은 한 번에 2GB, 20,000개까지입니다. 링크, 실행 권한, 수정 시각은 옮기지 않습니다. 드래그와 이미지 복사는 지원하지 않습니다.
+- 맥에서 데스크탑, 문서, 다운로드 폴더의 파일을 처음 보낼 때 접근 허용 창이 맥에 뜰 수 있습니다.
 
 ## 테스트
 

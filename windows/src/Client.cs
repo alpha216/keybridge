@@ -100,6 +100,10 @@ namespace KeyBridge
         public Action<string> Status = delegate { };
         public Action<string> ClipReceived = delegate { };
         public double MouseSpeed = 1.0;
+        public string FileRoot;                          // null: no file sharing
+        public Action<FileLink> FilesConnecting = delegate { };
+        public Action LeftWindows = delegate { };        // the pointer went to the Mac; called while locked
+        FileLink files;
         double restX, restY;
 
         public Client(IOutput output, IPointer p, KeyMap map)
@@ -143,6 +147,7 @@ namespace KeyBridge
         {
             TcpClient c = new TcpClient();
             SecureChannel ch = null;
+            FileLink link = null;
             try
             {
                 lock (gate) tcp = c;
@@ -158,12 +163,22 @@ namespace KeyBridge
                 if (ok[0] != Msg.HelloOk || ok[1] != Msg.Version) throw new IOException("버전이 다릅니다");
                 paired = true;
                 lock (gate) channel = ch;
+                if (FileRoot != null && ok.Length >= 19 && (ok[2] & Msg.CanShareFiles) != 0)
+                {
+                    byte[] token = new byte[16];
+                    Buffer.BlockCopy(ok, 3, token, 0, 16);
+                    link = new FileLink(host, port, code, token, FileRoot);
+                    FilesConnecting(link);
+                    lock (gate) files = link;
+                    link.Start();
+                }
                 Status("연결됨: " + host);
                 while (!stop) Handle(ch.Receive());
             }
             finally
             {
-                lock (gate) { channel = null; tcp = null; active = false; mapper.ReleaseAll(); }
+                lock (gate) { channel = null; tcp = null; active = false; mapper.ReleaseAll(); files = null; }
+                if (link != null) link.Stop();
                 c.Close();
                 if (ch != null) ch.Dispose();
             }
@@ -185,6 +200,8 @@ namespace KeyBridge
             ThreadPool.QueueUserWorkItem(delegate { try { ch.Send(Msg.Make(Msg.Clip, b)); } catch (Exception) { } });
         }
 
+        public FileLink Files { get { lock (gate) return files; } }
+
         // Hands control back, for example when the PC gets locked.
         public void ReturnToMac() { lock (gate) if (active) GoBack(32768); }
 
@@ -193,6 +210,7 @@ namespace KeyBridge
             active = false;
             mapper.ReleaseAll();
             channel.Send(Msg.Make(Msg.Return, Msg.U32(epoch), Msg.U16(frac)));
+            LeftWindows();
         }
 
         void Handle(byte[] m)
@@ -212,7 +230,12 @@ namespace KeyBridge
                         pointer.MoveTo(pos);
                         lastMove = now; restX = restY = 0; active = true;
                         return;
-                    case Msg.Leave: active = false; mapper.ReleaseAll(); return;
+                    case Msg.Leave:
+                        bool was = active;
+                        active = false;
+                        mapper.ReleaseAll();
+                        if (was) LeftWindows();
+                        return;
                 }
                 if (!active) return;
                 switch (m[0])

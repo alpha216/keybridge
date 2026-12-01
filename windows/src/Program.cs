@@ -118,13 +118,18 @@ namespace KeyBridge
         [DllImport("user32.dll")] static extern bool RemoveClipboardFormatListener(IntPtr h);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterClipboardFormat(string name);
         [DllImport("user32.dll")] static extern bool IsClipboardFormatAvailable(uint f);
+        [DllImport("user32.dll")] static extern uint GetClipboardSequenceNumber();
 
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ToolStripMenuItem status = new ToolStripMenuItem("시작하는 중");
+        readonly ToolStripMenuItem fileStatus = new ToolStripMenuItem();
         readonly uint excludeFormat = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         Settings settings = Settings.Load();
         Client client;
         string lastClip;
+        string[] pendingFiles, lastFiles;        // copied here and not sent yet; received from the Mac
+        uint pendingSeq;
+        int seqAtOffer;
 
         static string MapPath { get { return Path.Combine(Settings.Dir, "keymap.txt"); } }
 
@@ -134,6 +139,9 @@ namespace KeyBridge
             ContextMenuStrip menu = new ContextMenuStrip();
             status.Enabled = false;
             menu.Items.Add(status);
+            fileStatus.Visible = false;
+            fileStatus.Click += delegate { FileLink l = client == null ? null : client.Files; if (l != null) l.Cancel(); };
+            menu.Items.Add(fileStatus);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("설정...", null, delegate { OpenSettings(); });
             menu.Items.Add("키 매핑 편집", null, delegate { Process.Start("notepad.exe", "\"" + MapPath + "\""); });
@@ -186,6 +194,15 @@ namespace KeyBridge
             c.MouseSpeed = settings.Speed;
             c.Status = delegate(string s) { Ui(delegate { if (client == c) SetStatus(s); }); };
             c.ClipReceived = delegate(string s) { Ui(delegate { SetClip(s); }); };
+            c.FileRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyBridge", "Received");
+            c.LeftWindows = delegate { Ui(delegate { if (client == c) SendFiles(); }); };
+            c.FilesConnecting = delegate(FileLink l)
+            {
+                l.Changed = delegate { Ui(delegate { if (client == c) ShowFiles(); }); };
+                l.Started = delegate { seqAtOffer = (int)GetClipboardSequenceNumber(); };
+                l.Received = delegate(string[] paths) { Ui(delegate { if (client == c) SetFiles(paths); }); };
+                l.Notice = delegate(string s) { Ui(delegate { Balloon(s); }); };
+            };
             c.Start(settings.Host, settings.Port, settings.Code);
         }
 
@@ -216,11 +233,70 @@ namespace KeyBridge
             base.WndProc(ref m);
         }
 
+        void ShowFiles()
+        {
+            FileLink l = client.Files;
+            string s = l == null ? null : l.Status;
+            fileStatus.Visible = s != null;
+            if (s != null) fileStatus.Text = s + " (누르면 취소)";
+        }
+
+        void Balloon(string s) { tray.ShowBalloonTip(4000, "KeyBridge", s, ToolTipIcon.Info); }
+
+        void SendFiles()
+        {
+            string[] paths = pendingFiles;
+            uint seq = pendingSeq;
+            FileLink l = client.Files;
+            if (paths == null || l == null) return;
+            bool started = l.Send(paths, delegate(bool lost)
+            {
+                // Try again next time, unless something else was copied since.
+                if (lost) Ui(delegate { if (pendingFiles == null && GetClipboardSequenceNumber() == seq) { pendingFiles = paths; pendingSeq = seq; } });
+            });
+            if (started) pendingFiles = null;            // each copy is sent once
+        }
+
+        void SetFiles(string[] paths)
+        {
+            if (GetClipboardSequenceNumber() != (uint)seqAtOffer)
+            {
+                // Something newer was copied while the files were on their way: leave it alone.
+                Balloon("받은 파일: " + Path.GetDirectoryName(paths[0]));
+                return;
+            }
+            System.Collections.Specialized.StringCollection list = new System.Collections.Specialized.StringCollection();
+            list.AddRange(paths);
+            DataObject data = new DataObject();
+            data.SetFileDropList(list);
+            data.SetData("Preferred DropEffect", new MemoryStream(new byte[] { 1, 0, 0, 0 }));   // copy, not move
+            lastFiles = paths;
+            try { Clipboard.SetDataObject(data, true, 5, 60); }
+            catch (ExternalException) { Balloon("클립보드를 쓰지 못했습니다. 받은 파일: " + Path.GetDirectoryName(paths[0])); return; }
+            Balloon("파일 " + paths.Length + "개를 받았습니다. 붙여넣을 수 있습니다.");
+        }
+
+        static bool Same(string[] a, string[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
         void ClipChanged()
         {
+            pendingFiles = null;
             if (client == null || IsClipboardFormatAvailable(excludeFormat)) return;   // password managers opt out
             try
             {
+                if (Clipboard.ContainsFileDropList())
+                {
+                    System.Collections.Specialized.StringCollection list = Clipboard.GetFileDropList();
+                    string[] paths = new string[list.Count];
+                    list.CopyTo(paths, 0);
+                    if (paths.Length > 0 && !Same(paths, lastFiles)) { pendingFiles = paths; pendingSeq = GetClipboardSequenceNumber(); }
+                    return;
+                }
                 if (!Clipboard.ContainsText()) return;
                 string t = Lf(Clipboard.GetText());
                 if (t.Length == 0 || t == lastClip) return;

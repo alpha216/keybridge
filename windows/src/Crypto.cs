@@ -233,8 +233,9 @@ namespace KeyBridge
     public static class Msg
     {
         public const byte Hello = 1, HelloOk = 2, Enter = 3, Leave = 4, Move = 5, Button = 6,
-            Wheel = 7, Key = 8, Clip = 9, Ping = 10, Pong = 11, Return = 12;
-        public const byte Version = 1;
+            Wheel = 7, Key = 8, Clip = 9, Ping = 10, Pong = 11, Return = 12, FileHello = 13, FileOk = 14,
+            FileOffer = 20, FileEntry = 21, FileData = 22, FileEnd = 23, FileAbort = 24, FileStop = 25;
+        public const byte Version = 1, CanShareFiles = 1;
 
         public static byte[] Make(byte type, params byte[][] parts)
         {
@@ -246,6 +247,8 @@ namespace KeyBridge
         public static byte[] U8(int v) { return new byte[] { (byte)v }; }
         public static byte[] U16(int v) { return new byte[] { (byte)(v >> 8), (byte)v }; }
         public static byte[] U32(uint v) { return new byte[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; }
+        public static byte[] U64(long v) { return Kdf.Concat(U32((uint)(v >> 32)), U32((uint)v)); }
+        public static long GetI64(byte[] b, int o) { return ((long)GetU32(b, o) << 32) | GetU32(b, o + 4); }
         public static int GetU16(byte[] b, int o) { return (b[o] << 8) | b[o + 1]; }
         public static int GetI16(byte[] b, int o) { return (short)GetU16(b, o); }
         public static uint GetU32(byte[] b, int o) { return ((uint)GetU16(b, o) << 16) | (uint)GetU16(b, o + 2); }

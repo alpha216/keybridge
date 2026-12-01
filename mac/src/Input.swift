@@ -104,6 +104,7 @@ final class InputController {
     private var moveX = 0.0, moveY = 0.0
 
     var onChange: (() -> Void)?
+    var onEnter: (() -> Void)?
 
     init(server: Server, caps: CapsRemap, config: Config) {
         self.server = server
@@ -161,6 +162,7 @@ final class InputController {
         // delta, which Windows would take for a move back across the edge.
         CGAssociateMouseAndMouseCursorPosition(0)
         onChange?()
+        onEnter?()
     }
 
     // Safe to call at any time.

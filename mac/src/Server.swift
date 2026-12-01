@@ -6,10 +6,15 @@ enum Msg {
     static let hello: UInt8 = 1, helloOk: UInt8 = 2, enter: UInt8 = 3, leave: UInt8 = 4, move: UInt8 = 5
     static let button: UInt8 = 6, wheel: UInt8 = 7, key: UInt8 = 8, clip: UInt8 = 9
     static let ping: UInt8 = 10, pong: UInt8 = 11, ret: UInt8 = 12
+    static let fileHello: UInt8 = 13, fileOk: UInt8 = 14
+    static let fileOffer: UInt8 = 20, fileEntry: UInt8 = 21, fileData: UInt8 = 22, fileEnd: UInt8 = 23
+    static let fileAbort: UInt8 = 24, fileStop: UInt8 = 25
     static let version: UInt8 = 1
+    static let canShareFiles: UInt8 = 1       // capability bit in helloOk
 
     static func u16(_ v: Int) -> [UInt8] { [UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)] }
     static func u32(_ v: UInt32) -> [UInt8] { u16(Int(v >> 16)) + u16(Int(v & 0xFFFF)) }
+    static func u64(_ v: UInt64) -> [UInt8] { u32(UInt32(v >> 32)) + u32(UInt32(v & 0xFFFF_FFFF)) }
     static func i16(_ v: Int) -> [UInt8] { u16(max(-32768, min(32767, v)) & 0xFFFF) }
 }
 
@@ -27,7 +32,11 @@ final class Peer {
     private(set) var name = ""
     private(set) var lastReceived = Date()
     private var closed = false
+    private var handedOver = false
+    // Ties a file connection to this one.
+    let token = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
 
+    var onFiles: ((Data, FileChannel) -> Bool)?
     var onReady: (() -> Void)?
     var onMessage: ((UInt8, Data) -> Void)?
     var onClose: (() -> Void)?
@@ -47,7 +56,7 @@ final class Peer {
         connection.start(queue: .main)
         receive()
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            if let self = self, !self.ready { self.close() }
+            if let self = self, !self.ready, !self.handedOver { self.close() }
         }
     }
 
@@ -61,11 +70,12 @@ final class Peer {
 
     private func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, error in
-            guard let self = self, !self.closed else { return }
+            guard let self = self, !self.closed, !self.handedOver else { return }
             if let data = data {
                 self.buffer.append(data)
                 do { try self.process() } catch { self.close(); return }
             }
+            if self.handedOver { return }
             if done || error != nil { self.close() } else { self.receive() }
         }
     }
@@ -82,7 +92,7 @@ final class Peer {
             guard let hello = take(Peer.helloLength) else { return }
             try handshake(hello)
         }
-        while !closed, let keys = keys, buffer.count >= 4 {
+        while !closed, !handedOver, let keys = keys, buffer.count >= 4 {
             let h = [UInt8](buffer.prefix(4))
             let length = Int(h[0]) << 24 | Int(h[1]) << 16 | Int(h[2]) << 8 | Int(h[3])
             // Nobody unauthenticated needs more than a short hello.
@@ -110,10 +120,16 @@ final class Peer {
 
     private func handle(_ type: UInt8, _ body: Data) {
         if !ready {
+            if type == Msg.fileHello, body.count == 17, body[0] == Msg.version, let keys = keys {
+                let ch = FileChannel(connection, keys: keys, rx: rx, tx: tx, buffer: buffer)
+                handedOver = onFiles?(body.subdata(in: 1..<17), ch) ?? false
+                if !handedOver { close() }
+                return
+            }
             guard type == Msg.hello, body.first == Msg.version else { close(); return }
             name = String(decoding: body.dropFirst(), as: UTF8.self)
             ready = true
-            send(Msg.helloOk, [Msg.version])
+            send(Msg.helloOk, [Msg.version, Msg.canShareFiles] + [UInt8](token))
             onReady?()
             return
         }
@@ -135,6 +151,7 @@ final class Server {
 
     var onMessage: ((UInt8, Data) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onFiles: ((FileChannel) -> Void)?
     var onChange: (() -> Void)?
 
     func start(port: UInt16, code: String) {
@@ -177,6 +194,13 @@ final class Server {
                 self.onDisconnect?()
                 self.onChange?()
             }
+        }
+        p.onFiles = { [weak self] token, channel in
+            guard let self = self else { return false }
+            self.pending[id] = nil
+            guard let current = self.peer, current.token == token else { return false }
+            self.onFiles?(channel)
+            return true
         }
         p.onMessage = { [weak self, weak p] type, body in
             guard let self = self, let p = p, self.peer === p else { return }

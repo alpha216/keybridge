@@ -168,6 +168,189 @@ static class Tests
         failed++; Console.WriteLine("FAIL timeout: " + what);
     }
 
+    static string ToHex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
+
+    static byte[] Offer(long total, uint count) { return Msg.Make(Msg.FileOffer, Msg.U32(9), Msg.U64(total), Msg.U32(count)); }
+
+    static byte[] Entry(string path, long size)
+    {
+        return Msg.Make(Msg.FileEntry, Msg.U32(9), Msg.U8(0), Msg.U64(size), Encoding.UTF8.GetBytes(path));
+    }
+
+    static void Refused(string name, string root, params byte[][] messages)
+    {
+        FileReceiver r = new FileReceiver(root);
+        bool threw = false;
+        try { foreach (byte[] m in messages) r.Handle(m); } catch (FileProblem) { threw = true; }
+        r.Reset();
+        Eq("refused: " + name, true, threw);
+    }
+
+    static void FileTests(string work)
+    {
+        string root = Path.Combine(work, "in"), src = Path.Combine(work, "src");
+        Directory.CreateDirectory(Path.Combine(src, "g", "d"));
+        Directory.CreateDirectory(Path.Combine(src, "d", "empty"));
+
+        // The same bytes are checked in mac/src/Files.swift.
+        File.WriteAllText(Path.Combine(src, "g", "d", "한.txt"), "hi");
+        long total;
+        List<string> hex = new List<string>();
+        List<FileItem> items = FileSender.Collect(new string[] { Path.Combine(src, "g", "d") }, delegate { return false; }, out total);
+        FileSender.Run(7, items, total, delegate(byte[] m) { hex.Add(ToHex(m)); }, delegate { return false; }, delegate { });
+        Eq("golden bytes", "1400000007000000000000000200000002 150000000701000000000000000064 " +
+            "1500000007000000000000000002642fed959c2e747874 16000000076869 1700000007", string.Join(" ", hex.ToArray()));
+
+        byte[] big = new byte[700000];
+        for (int i = 0; i < big.Length; i++) big[i] = (byte)(i * 31);
+        File.WriteAllBytes(Path.Combine(src, "d", "big.bin"), big);
+        File.WriteAllText(Path.Combine(src, "zero"), "");
+        File.WriteAllText(Path.Combine(src, "d", "zero"), "a");
+        FileReceiver r = new FileReceiver(root);
+        FileReceiver.Event last = FileReceiver.Event.None;
+        items = FileSender.Collect(new string[] { Path.Combine(src, "d"), Path.Combine(src, "zero"), Path.Combine(src, "d", "zero") },
+            delegate { return false; }, out total);
+        FileSender.Run(1, items, total, delegate(byte[] m) { last = r.Handle(m); }, delegate { return false; }, delegate { });
+        Eq("round trip", FileReceiver.Event.Finished, last);
+        string[] got = r.Result;
+        Eq("top names", "d|zero|zero (2)", string.Join("|", Array.ConvertAll(got, delegate(string s) { return Path.GetFileName(s); })));
+        Eq("content", Convert.ToBase64String(Kdf.Sha256(big)), Convert.ToBase64String(Kdf.Sha256(File.ReadAllBytes(Path.Combine(got[0], "big.bin")))));
+        Eq("empty file", 0L, new FileInfo(got[1]).Length);
+        Eq("same name", "a", File.ReadAllText(got[2]));
+        Eq("empty folder", true, Directory.Exists(Path.Combine(got[0], "empty")));
+
+        foreach (string p in new string[] { "../x", "a/../../x", "/etc/x", "a//b", ".", "a/.", "x\0y", "a/" })
+            Refused("path " + p, root, Offer(1, 1), Entry(p, 1));
+        Refused("total over limit", root, Offer(FileLimit.Total + 1, 1));
+        Refused("negative total", root, Offer(-1, 1));
+        Refused("no entries", root, Offer(0, 0));
+        Refused("too many entries", root, Offer(0, 20001));
+        Refused("entry over total", root, Offer(1, 1), Entry("a", 2));
+        Refused("data over entry", root, Offer(1, 1), Entry("a", 1), Msg.Make(Msg.FileData, Msg.U32(9), new byte[2]));
+        Refused("data without entry", root, Offer(1, 1), Msg.Make(Msg.FileData, Msg.U32(9), new byte[1]));
+        Refused("early end", root, Offer(1, 1), Msg.Make(Msg.FileEnd, Msg.U32(9)));
+        Refused("extra entry", root, Offer(0, 1), Entry("a", 0), Entry("b", 0));
+        Refused("short message", root, new byte[] { Msg.FileOffer, 1 });
+
+        Eq("bad characters", "a_b_c", FileName.Safe("a:b\\c"));
+        Eq("dots and spaces", "a", FileName.Safe("a. ."));
+        Eq("only dots", "_", FileName.Safe("..."));
+        Eq("device name", "_con.txt", FileName.Safe("con.txt"));
+        Eq("device port", "_COM1", FileName.Safe("COM1"));
+        Eq("not a device", "console", FileName.Safe("console"));
+        r.Handle(Offer(0, 2)); r.Handle(Entry("..\\evil", 0)); r.Handle(Entry("C:\\x", 0));
+        r.Handle(Msg.Make(Msg.FileEnd, Msg.U32(9)));
+        foreach (string s in r.Result) Eq("stays inside: " + s, true, Path.GetFullPath(s).StartsWith(Path.GetFullPath(root) + "\\"));
+
+        int before = Directory.GetDirectories(root).Length;
+        r.Handle(Offer(5, 1)); r.Handle(Entry("a", 5));
+        Eq("stale id ignored", FileReceiver.Event.None, r.Handle(Msg.Make(Msg.FileEnd, Msg.U32(8))));
+        Eq("abort", FileReceiver.Event.Aborted, r.Handle(Msg.Make(Msg.FileAbort, Msg.U32(9), Msg.U8(3))));
+        Eq("abort removes files", before, Directory.GetDirectories(root).Length);
+
+        string old = Path.Combine(root, Guid.NewGuid().ToString("N")), mine = Path.Combine(root, "keep me");
+        Directory.CreateDirectory(old); Directory.CreateDirectory(mine);
+        Directory.SetLastWriteTimeUtc(old, DateTime.UtcNow.AddDays(-8));
+        Directory.SetLastWriteTimeUtc(mine, DateTime.UtcNow.AddDays(-8));
+        FileReceiver.Clean(root);
+        Eq("old folder removed", false, Directory.Exists(old));
+        Eq("other folder kept", true, Directory.Exists(mine));
+        Eq("recent folder kept", before + 1, Directory.GetDirectories(root).Length);
+
+        string huge = Path.Combine(work, "huge");
+        using (FileStream f = File.Create(huge)) f.SetLength(FileLimit.Total + 1);
+        byte reason = 0;
+        try { FileSender.Collect(new string[] { huge }, delegate { return false; }, out total); } catch (FileProblem e) { reason = e.Reason; }
+        Eq("too big", FileProblem.TooBig, reason);
+        File.Delete(huge);
+    }
+
+    // Plays the Mac: control connection first, then the file connection that Windows opens.
+    static void FileNetworkTests(KeyMap map, string work)
+    {
+        const string code = "ABCDEFGHIJKLMNOPQRST";
+        TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        string[] got = null; string notice = null; int left = 0; FileLink link = null;
+        Fake f = new Fake();
+        Client c = new Client(f, f, map);
+        c.FileRoot = Path.Combine(work, "netin");
+        c.LeftWindows = delegate { left++; };
+        c.FilesConnecting = delegate(FileLink x)
+        {
+            link = x;
+            x.Received = delegate(string[] p) { got = p; };
+            x.Notice = delegate(string s) { notice = s; };
+        };
+        c.Start("127.0.0.1", ((IPEndPoint)l.LocalEndpoint).Port, code);
+        byte[] token = new byte[16];
+        for (int i = 0; i < 16; i++) token[i] = (byte)(i + 1);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            SecureChannel s = SecureChannel.Accept(t.GetStream(), code);
+            s.Receive();
+            s.Send(Msg.Make(Msg.HelloOk, Msg.U8(1), Msg.U8(Msg.CanShareFiles), token));
+            using (TcpClient t2 = l.AcceptTcpClient())
+            {
+                t2.ReceiveTimeout = 10000;
+                SecureChannel fs = SecureChannel.Accept(t2.GetStream(), code);
+                Eq("file hello", ToHex(Msg.Make(Msg.FileHello, Msg.U8(1), token)), ToHex(fs.Receive()));
+                fs.Send(Msg.Make(Msg.FileOk));
+                Wait("link ready", delegate { return link != null && link.Ready; });
+                fs.Send(Offer(3, 1)); fs.Send(Entry("한글.txt", 3));
+                fs.Send(Msg.Make(Msg.FileData, Msg.U32(9), Encoding.ASCII.GetBytes("abc")));
+                fs.Send(Msg.Make(Msg.FileEnd, Msg.U32(9)));
+                Wait("file from Mac", delegate { return got != null; });
+                Eq("its content", "abc", File.ReadAllText(got[0]));
+                fs.Send(Offer(1, 1)); fs.Send(Entry("../x", 1));
+                Eq("bad path answered with stop", ToHex(Msg.Make(Msg.FileStop, Msg.U32(9), Msg.U8(4))), ToHex(fs.Receive()));
+                Wait("and a notice", delegate { return notice != null; });
+
+                bool? lost = null;
+                string big = Path.Combine(work, "big");
+                using (FileStream x = File.Create(big)) x.SetLength(20 << 20);
+                Eq("send starts", true, link.Send(new string[] { big }, delegate(bool b) { lost = b; }));
+                FileReceiver r = new FileReceiver(Path.Combine(work, "macin"));
+                FileReceiver.Event e = FileReceiver.Event.None;
+                while (e != FileReceiver.Event.Finished) e = r.Handle(fs.Receive());
+                Eq("file to Mac", (long)(20 << 20), new FileInfo(r.Result[0]).Length);
+                Wait("sent", delegate { return lost == false; });
+
+                lost = null;
+                link.Send(new string[] { big }, delegate(bool b) { lost = b; });
+                Eq("offer", Msg.FileOffer, fs.Receive()[0]);
+                link.Cancel();
+                byte[] m;
+                do m = fs.Receive(); while (m[0] != Msg.FileAbort);
+                Eq("cancelled", FileProblem.Cancelled, m[5]);
+                Wait("cancel is not a loss", delegate { return lost == false; });
+
+                fs.Send(Offer(10, 1)); fs.Send(Entry("part", 10));
+                Wait("receiving", delegate { return link.Status != null; });
+                link.Cancel();
+                Eq("stop sent", Msg.FileStop, fs.Receive()[0]);
+                fs.Send(Msg.Make(Msg.FileAbort, Msg.U32(9), Msg.U8(3)));
+                Wait("receive dropped", delegate { return link.Status == null; });
+                Eq("only the finished file is left", 1, Directory.GetDirectories(c.FileRoot).Length);
+
+                s.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(0)));
+                s.Send(Msg.Make(Msg.Leave));
+                Wait("leaving Windows is reported", delegate { return left == 1; });
+                s.Send(Msg.Make(Msg.Enter, Msg.U32(2), Msg.U8(1), Msg.U16(0)));
+                s.Send(Msg.Make(Msg.Move, Msg.U16(-500 & 0xFFFF), Msg.U16(0)));
+                s.Send(Msg.Make(Msg.Leave));
+                Wait("only once per visit", delegate { return left == 2; });
+
+                lost = null;
+                link.Send(new string[] { big }, delegate(bool b) { lost = b; });
+                fs.Receive();
+            }
+            Wait("link gone", delegate { return !link.Ready; });
+        }
+        c.Stop();
+        l.Stop();
+    }
+
     static void NetworkTests(KeyMap map)
     {
         const string code = "ABCDEFGHIJKLMNOPQRST";
@@ -256,6 +439,10 @@ static class Tests
         SetProcessDpiAwarenessContext((IntPtr)(-4));
         KeyMap map = KeyMap.Parse(File.ReadAllText(args[0], Encoding.UTF8));
         CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
+        string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(work);
+        try { FileTests(work); FileNetworkTests(map, work); }
+        finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");
         return failed == 0 ? 0 : 1;

@@ -1,0 +1,30 @@
+name: build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: .\windows\build.cmd
+        shell: cmd
+      - run: .\windows\bin\Tests.exe .\windows\keymap.txt
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KeyBridge-windows
+          path: windows/bin/KeyBridge.exe
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash mac/build.sh
