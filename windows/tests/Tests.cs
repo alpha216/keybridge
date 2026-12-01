@@ -40,6 +40,7 @@ static class Tests
         public void Button(int b, bool d) { if (d) Down.Add("b" + b); else Down.Remove("b" + b); Add((d ? "+" : "-") + "b" + b); }
         public void Wheel(int h, int v) { Add("wheel" + v); }
         public void Hangul() { Add("hangul"); }
+        public void Media(ushort vk, bool d) { if (d) Down.Add("m" + vk); else Down.Remove("m" + vk); Add((d ? "+m" : "-m") + vk.ToString("x2")); }
         public void Minimize() { Add("minimize"); }
         public void Lock() { Add("lock"); }
         public string ForegroundExe() { return Exe; }
@@ -414,6 +415,7 @@ static class Tests
             SecureChannel ch = SecureChannel.Accept(t.GetStream(), code);
             ch.Receive();
             ch.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
+            Eq("media first", Msg.MediaReady, ch.Receive()[0]);
             Eq("says it is ready", Msg.TouchReady, ch.Receive()[0]);
             ch.Send(TouchMsg(1, 1, 10, 10, 2, 20, 20));       // not entered yet
             ch.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(0)));
@@ -461,6 +463,7 @@ static class Tests
             ch.Receive();
             ch.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
             ch.Send(Msg.Make(Msg.Ping));
+            Eq("media only", Msg.MediaReady, ch.Receive()[0]);
             Eq("stays quiet when unsupported", Msg.Pong, ch.Receive()[0]);
             pad.Take();
             ch.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(0)));
@@ -471,6 +474,45 @@ static class Tests
         }
         cl.Stop();
         l.Stop();
+    }
+
+    static string Reason(Action a) { try { a(); return "ok"; } catch (IOException e) { return e.Message; } }
+
+    static void UpdateTests(string work)
+    {
+        Eq("version of this build", File.ReadAllText(Path.Combine("mac", "VERSION")).Trim(), Updater.Installed);
+        Eq("tag", "0.6.10", Updater.VersionFrom("{\"a\":1, \"tag_name\": \"v0.6.10\",\"b\":2}"));
+        Eq("odd tag", null, Updater.VersionFrom("{\"tag_name\":\"v1.0/../../x\"}"));
+        Eq("numeric compare", true, Updater.IsNewer("0.10.0", "0.9.9"));
+        Eq("same", false, Updater.IsNewer("0.5.0", "0.5.0"));
+        string hex = string.Concat(System.Linq.Enumerable.Repeat("Ab", 32));
+        Eq("digest", hex.ToLowerInvariant(), Updater.Digest("KeyBridge.exe", "x\r\n" + hex + "  KeyBridge.exe\r\n"));
+        Eq("digest of another file", null, Updater.Digest("KeyBridge.exe", hex + "  xKeyBridge.exe"));
+        Eq("short digest", null, Updater.Digest("KeyBridge.exe", "abcd  KeyBridge.exe"));
+
+        string exe = Path.Combine(work, "app.exe");
+        byte[] fresh = Encoding.ASCII.GetBytes("new program");
+        string good = ToHex(Kdf.Sha256(fresh)) + "  KeyBridge.exe\n", sums = good, asked = "";
+        Func<string, byte[]> get = delegate(string url) { asked = url; return url.EndsWith("SHA256SUMS") ? Encoding.ASCII.GetBytes(sums) : fresh; };
+        Func<string, string> ver = delegate { return "0.6.0"; };
+        File.WriteAllText(exe, "old program");
+        Eq("older refused", "더 새로운 버전이 아닙니다", Reason(delegate { Updater.Install("0.4.0", exe, "0.5.0", get, ver); }));
+        sums = "";
+        Eq("no checksum refused", "릴리스에 검사값이 없습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+        sums = hex + "  KeyBridge.exe";
+        Eq("damaged refused", "받은 파일이 손상됐습니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+        sums = good;
+        Eq("wrong version refused", "받은 프로그램의 버전이 다릅니다", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, delegate { return "0.5.0"; }); }));
+        Eq("still the old program", "old program", File.ReadAllText(exe));
+        Eq("nothing left behind", false, File.Exists(exe + ".new"));
+        using (new FileStream(exe, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))   // as if running
+            Eq("installed", "ok", Reason(delegate { Updater.Install("0.6.0", exe, "0.5.0", get, ver); }));
+        Eq("url", "https://github.com/alpha216/keybridge/releases/download/v0.6.0/KeyBridge.exe", asked);
+        Eq("now the new program", "new program", File.ReadAllText(exe));
+        Eq("the old one is kept until the restart", "old program", File.ReadAllText(exe + ".old"));
+        Updater.CleanUp(exe);
+        Eq("then removed", false, File.Exists(exe + ".old"));
+        Eq("reads a program's version", Updater.Installed, Updater.FileVersion(System.Reflection.Assembly.GetExecutingAssembly().Location));
     }
 
     static void NetworkTests(KeyMap map)
@@ -490,6 +532,7 @@ static class Tests
             SecureChannel s = SecureChannel.Accept(t.GetStream(), code);
             Eq("hello", Msg.Hello, s.Receive()[0]);
             s.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
+            Eq("media ready", Msg.MediaReady, s.Receive()[0]);
             s.Send(Msg.Make(Msg.Move, Msg.U16(50), Msg.U16(0)));   // ignored: not entered yet
             s.Send(Msg.Make(Msg.Enter, Msg.U32(7), Msg.U8(1), Msg.U16(32768)));
             s.Send(Msg.Make(Msg.Move, Msg.U16(100), Msg.U16(-19 & 0xFFFF)));
@@ -497,6 +540,11 @@ static class Tests
             foreach (int[] k in new int[][] { new int[] { 55, 1 }, new int[] { 8, 1 }, new int[] { 8, 0 }, new int[] { 55, 0 } })
                 s.Send(Msg.Make(Msg.Key, Msg.U16(k[0]), Msg.U8(k[1]), Msg.U8(0)));
             Wait("cmd+c over network", delegate { lock (f.Log) return f.Log.ToString() == "+ctrl +c -c -ctrl"; });
+            f.Take();
+            foreach (int[] k in new int[][] { new int[] { 1, 1 }, new int[] { 1, 1 }, new int[] { 1, 0 }, new int[] { 9, 1 }, new int[] { 3, 0 }, new int[] { 4, 1 }, new int[] { 4, 0 } })
+                s.Send(Msg.Make(Msg.Media, Msg.U8(k[0]), Msg.U8(k[1])));
+            Wait("media keys", delegate { lock (f.Log) return f.Log.ToString() == "+maf +maf -maf +mb3 -mb3"; });
+            s.Send(Msg.Make(Msg.Media, Msg.U8(1)));       // malformed, ignored
             s.Send(Msg.Make(Msg.Clip, Encoding.UTF8.GetBytes("안녕 hello")));
             Wait("clipboard to Windows", delegate { return clip == "안녕 hello"; });
             c.SendClip("윈도우에서");
@@ -511,7 +559,8 @@ static class Tests
             s.Send(Msg.Make(Msg.Enter, Msg.U32(8), Msg.U8(1), Msg.U16(0)));
             s.Send(Msg.Make(Msg.Button, Msg.U8(0), Msg.U8(1)));
             s.Send(Msg.Make(Msg.Key, Msg.U16(56), Msg.U8(1), Msg.U8(0)));
-            Wait("held", delegate { return f.Down.Count == 2; });
+            s.Send(Msg.Make(Msg.Media, Msg.U8(2), Msg.U8(1)));
+            Wait("held", delegate { return f.Down.Count == 3; });
         }
         Wait("everything released on disconnect", delegate { return f.Down.Count == 0; });
         using (TcpClient t = l.AcceptTcpClient())   // reconnects by itself; now the code is wrong
@@ -563,7 +612,7 @@ static class Tests
         CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");

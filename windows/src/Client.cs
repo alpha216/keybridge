@@ -178,6 +178,7 @@ namespace KeyBridge
                 }
                 Status("연결됨: " + host);
                 lock (gate) touching = padOpen = Touchpad != null && Touchpad.Open();
+                ch.Send(Msg.Make(Msg.MediaReady));
                 if (touching) ch.Send(Msg.Make(Msg.TouchReady));
                 while (!stop) Handle(ch.Receive());
             }
@@ -272,6 +273,7 @@ namespace KeyBridge
                 {
                     case Msg.Move: Move(Msg.GetI16(m, 1), Msg.GetI16(m, 3), now); break;
                     case Msg.Button: mapper.Button(m[1], m[2] != 0); break;
+                    case Msg.Media: if (m.Length == 3) mapper.Media(m[1], m[2] != 0); break;
                     case Msg.Touch:
                         uint time;
                         System.Collections.Generic.List<int[]> contacts = TouchState.Parse(m, out time);
@@ -345,6 +347,8 @@ namespace KeyBridge
         {
             SendKey(0, k.Scan, 8u | (k.Ext ? 1u : 0u) | (down ? 0u : 2u));
         }
+
+        public void Media(ushort vk, bool down) { SendKey(vk, 0, 1u | (down ? 0u : 2u)); }
 
         public void Hangul()
         {

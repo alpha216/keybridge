@@ -233,7 +233,7 @@ namespace KeyBridge
     public static class Msg
     {
         public const byte Hello = 1, HelloOk = 2, Enter = 3, Leave = 4, Move = 5, Button = 6,
-            Wheel = 7, Key = 8, Clip = 9, Ping = 10, Pong = 11, Return = 12, FileHello = 13, FileOk = 14, TouchReady = 15, Touch = 16,
+            Wheel = 7, Key = 8, Clip = 9, Ping = 10, Pong = 11, Return = 12, FileHello = 13, FileOk = 14, TouchReady = 15, Touch = 16, Media = 17, MediaReady = 18,
             FileOffer = 20, FileEntry = 21, FileData = 22, FileEnd = 23, FileAbort = 24, FileStop = 25;
         public const byte Version = 1, CanShareFiles = 1;
 

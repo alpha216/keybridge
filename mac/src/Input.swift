@@ -104,6 +104,9 @@ final class InputController {
     private var moveX = 0.0, moveY = 0.0
     private let touch = TouchReader()
     private let filter = TouchFilter()
+    private var media = MediaRouter()
+    private static let systemDefined: UInt32 = 14
+    var mediaReady = false                                       // Windows can take media keys
     private var dropScroll = false
     // Rotate, begin, end, gesture, Mission Control and spaces, swipe, smart zoom, pressure. Partly undocumented.
     private static let gestures: Set<UInt32> = [18, 19, 20, 29, 30, 31, 32, 34]
@@ -133,6 +136,7 @@ final class InputController {
                                     .otherMouseDown, .otherMouseUp, .otherMouseDragged,
                                     .scrollWheel, .keyDown, .keyUp, .flagsChanged]
         var mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+        mask |= CGEventMask(1) << CGEventMask(InputController.systemDefined)
         for t in InputController.gestures { mask |= CGEventMask(1) << CGEventMask(t) }
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info = info else { return Unmanaged.passUnretained(event) }
@@ -245,6 +249,7 @@ final class InputController {
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if InputController.gestures.contains(type.rawValue) { return remote && touch.active }
+        if type.rawValue == InputController.systemDefined { return mediaKey(event) }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -318,6 +323,17 @@ final class InputController {
         }
         guard let bit = bits[code] else { return remote }
         return route(code, event.flags.rawValue & bit != 0, false)
+    }
+
+    private func mediaKey(_ event: CGEvent) -> Bool {
+        guard let e = NSEvent(cgEvent: event), e.subtype.rawValue == 8, let m = MediaEvent(data1: e.data1) else { return false }
+        switch media.route(m, remote: remote && mediaReady) {
+        case .mac: return false
+        case .nobody: return true
+        case .windows:
+            server.send(Msg.media, [m.key.rawValue, m.down ? 1 : 0])
+            return true
+        }
     }
 
     private func mouseButton(_ n: Int, _ down: Bool) -> Bool {

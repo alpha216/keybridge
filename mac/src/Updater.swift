@@ -1,8 +1,8 @@
 import Foundation
 
-// Asks GitHub whether a newer release exists. It never downloads or installs anything. Main thread only.
+// Asks GitHub whether a newer release exists, and installs it when the user says so. Main thread only.
 final class Updater {
-    enum State: Equatable { case unknown, checking, current, available(String), failed }
+    enum State: Equatable { case unknown, checking, current, available(String), installing(String), failed }
 
     static let page = URL(string: "https://github.com/alpha216/keybridge/releases/latest")!
     private static let api = URL(string: "https://api.github.com/repos/alpha216/keybridge/releases/latest")!
@@ -14,11 +14,14 @@ final class Updater {
     private let session = URLSession(configuration: .ephemeral)
     private(set) var state = State.unknown
     var onChange: (() -> Void)?
+    var onInstalled: (() -> Void)?
+    var onProblem: ((String) -> Void)?
 
     var isAvailable: Bool { if case .available = state { return true } else { return false } }
 
     func check() {
         if state == .checking { return }
+        if case .installing = state { return }
         let before = state
         set(.checking)
         var request = URLRequest(url: Updater.api, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -32,6 +35,24 @@ final class Updater {
                 if next == .failed, case .available = before { self?.set(before) } else { self?.set(next) }
             }
         }.resume()
+    }
+
+    func install() {
+        guard case .available(let version) = state else { return }
+        set(.installing(version))
+        let app = Bundle.main.bundleURL, installed = Updater.installed
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var problem: String?
+            do { try UpdateInstaller.install(version, over: app, installed: installed) }
+            catch let p as UpdateInstaller.Problem { problem = p.text }
+            catch { problem = error.localizedDescription }
+            DispatchQueue.main.async {
+                if let p = problem {
+                    self?.set(.available(version))
+                    self?.onProblem?(p)
+                } else { self?.onInstalled?() }
+            }
+        }
     }
 
     private func set(_ s: State) {

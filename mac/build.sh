@@ -24,6 +24,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <key>NSLocalNetworkUsageDescription</key><string>같은 네트워크의 Windows PC와 키보드, 마우스, 클립보드를 공유합니다.</string>
 </dict></plist>
 PLIST
-codesign --force --sign - "$APP"
+# A fixed identity keeps the permissions the user granted. Releases have one, local builds do not.
+codesign --force ${KB_KEYCHAIN:+--keychain "$KB_KEYCHAIN"} --sign "${KB_SIGN_IDENTITY:--}" "$APP"
 "$APP/Contents/MacOS/KeyBridge" --selftest
 echo "Build OK: mac/$APP"

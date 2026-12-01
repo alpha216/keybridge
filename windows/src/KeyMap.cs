@@ -19,6 +19,7 @@ namespace KeyBridge
         void Key(WinKey key, bool down);
         void Button(int button, bool down);
         void Wheel(int horizontal, int vertical);
+        void Media(ushort vk, bool down);
         void Hangul();
         void Minimize();
         void Lock();
@@ -210,6 +211,7 @@ namespace KeyBridge
         readonly HashSet<int> held = new HashSet<int>();      // Mac modifier key codes
         readonly Dictionary<int, Active> active = new Dictionary<int, Active>();
         readonly HashSet<int> buttons = new HashSet<int>();
+        readonly HashSet<ushort> media = new HashSet<ushort>();
         Mods injected;
         bool appTab, capsDown, capsFired;
         long capsAt;
@@ -382,6 +384,30 @@ namespace KeyBridge
             }
         }
 
+        // Codes from MediaKey in mac/src/Media.swift; the virtual key, or 0 when unknown.
+        public static ushort MediaKey(int code)
+        {
+            switch (code)
+            {
+                case 1: return 0xAF;     // volume up
+                case 2: return 0xAE;     // volume down
+                case 3: return 0xAD;     // mute
+                case 4: return 0xB3;     // play, pause
+                case 5: return 0xB0;     // next
+                case 6: return 0xB1;     // previous
+                default: return 0;
+            }
+        }
+
+        // Pressing again while held is a repeat, which keeps changing the volume.
+        public void Media(int code, bool down)
+        {
+            ushort vk = MediaKey(code);
+            if (vk == 0 || (!down && !media.Remove(vk))) return;
+            if (down) media.Add(vk);
+            o.Media(vk, down);
+        }
+
         public bool AnyButton { get { return buttons.Count > 0; } }
 
         public void Button(int b, bool down)
@@ -411,7 +437,8 @@ namespace KeyBridge
         {
             foreach (int c in new List<int>(active.Keys)) ReleaseKey(c);
             foreach (int b in new List<int>(buttons)) o.Button(b, false);
-            buttons.Clear(); held.Clear();
+            foreach (ushort vk in new List<ushort>(media)) o.Media(vk, false);
+            buttons.Clear(); held.Clear(); media.Clear();
             appTab = false; capsDown = false;
             SetMods(Mods.None);
         }

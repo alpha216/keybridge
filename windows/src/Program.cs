@@ -123,6 +123,10 @@ namespace KeyBridge
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ToolStripMenuItem status = new ToolStripMenuItem("시작하는 중");
         readonly ToolStripMenuItem fileStatus = new ToolStripMenuItem();
+        readonly ToolStripMenuItem update = new ToolStripMenuItem();
+        readonly System.Windows.Forms.Timer updateTimer = new System.Windows.Forms.Timer();
+        string newVersion;
+        bool updating;
         readonly uint excludeFormat = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         Settings settings = Settings.Load();
         Client client;
@@ -142,6 +146,12 @@ namespace KeyBridge
             fileStatus.Visible = false;
             fileStatus.Click += delegate { FileLink l = client == null ? null : client.Files; if (l != null) l.Cancel(); };
             menu.Items.Add(fileStatus);
+            update.Text = "버전 " + Updater.Installed + ", 업데이트 확인";
+            update.Click += delegate { if (newVersion == null) CheckUpdate(true); else InstallUpdate(); };
+            menu.Items.Add(update);
+            updateTimer.Interval = 6 * 3600 * 1000;
+            updateTimer.Tick += delegate { CheckUpdate(false); };
+            updateTimer.Start();
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("설정...", null, delegate { OpenSettings(); });
             menu.Items.Add("키 매핑 편집", null, delegate { Process.Start("notepad.exe", "\"" + MapPath + "\""); });
@@ -156,6 +166,7 @@ namespace KeyBridge
             Application.ApplicationExit += delegate { Shutdown(); };
             BeginInvoke((Action)delegate
             {
+                CheckUpdate(false);
                 if (settings.Host.Length == 0 || settings.Code.Length == 0) OpenSettings();
                 else Connect();
             });
@@ -217,6 +228,55 @@ namespace KeyBridge
             status.Text = s;
             string t = "KeyBridge: " + s;
             tray.Text = t.Length > 63 ? t.Substring(0, 63) : t;
+        }
+
+        void CheckUpdate(bool asked)
+        {
+            if (updating) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string version = null;
+                try { version = Updater.VersionFrom(Encoding.UTF8.GetString(Updater.Download(Updater.Api))); }
+                catch (Exception) { }                        // offline, for example
+                Ui(delegate
+                {
+                    if (version != null && Updater.IsNewer(version, Updater.Installed))
+                    {
+                        if (newVersion != version) Balloon(version + " 버전이 있습니다. 트레이 메뉴에서 업데이트할 수 있습니다.");
+                        newVersion = version;
+                        update.Text = version + " 버전으로 업데이트하고 다시 시작";
+                    }
+                    else if (asked) Balloon(version == null ? "업데이트를 확인하지 못했습니다" : "최신 버전입니다");
+                });
+            });
+        }
+
+        void InstallUpdate()
+        {
+            if (updating) return;
+            updating = true;
+            update.Enabled = false;
+            string version = newVersion, exe = Application.ExecutablePath;
+            update.Text = version + " 버전 설치 중";
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                string problem = null;
+                try { Updater.Install(version, exe, Updater.Installed, Updater.Download, Updater.FileVersion); }
+                catch (Exception e) { problem = e.Message; }
+                Ui(delegate
+                {
+                    if (problem == null)
+                    {
+                        Process.Start(exe, "--updated");
+                        Application.Exit();
+                        return;
+                    }
+                    updating = false;
+                    update.Enabled = true;
+                    update.Text = version + " 버전으로 업데이트하고 다시 시작";
+                    MessageBox.Show("업데이트하지 못했습니다.\n" + problem, "KeyBridge");
+                });
+            });
         }
 
         static string Lf(string s) { return s.Replace("\r\n", "\n"); }
@@ -320,14 +380,21 @@ namespace KeyBridge
         [DllImport("user32.dll")] static extern bool SetProcessDpiAwarenessContext(IntPtr v);
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
             bool first;
             using (Mutex mutex = new Mutex(true, "KeyBridge.Client", out first))
             {
+                if (!first && args.Length > 0 && args[0] == "--updated")
+                {
+                    // The old version is still on its way out.
+                    try { first = mutex.WaitOne(15000); } catch (AbandonedMutexException) { first = true; }
+                }
                 if (!first) { MessageBox.Show("KeyBridge가 이미 실행 중입니다. 작업 표시줄의 알림 영역을 확인하세요."); return; }
                 try { SetProcessDpiAwarenessContext((IntPtr)(-4)); } catch (EntryPointNotFoundException) { }
                 Application.EnableVisualStyles();
+                string exe = Application.ExecutablePath;
+                ThreadPool.QueueUserWorkItem(delegate { Updater.CleanUp(exe); });
                 TrayApp app = new TrayApp();
                 Application.Run();
                 GC.KeepAlive(app);

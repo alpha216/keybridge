@@ -106,11 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         server.onDisconnect = { [weak self] in
             self?.input.leave()
             self?.input.touchReady = false
+            self?.input.mediaReady = false
             self?.files.detach()
         }
         server.onMessage = { [weak self] type, body in
             if type == Msg.ret { self?.input.returned(body) }
             if type == Msg.touchReady { self?.input.touchReady = true }
+            if type == Msg.mediaReady { self?.input.mediaReady = true }
             if type == Msg.clip { self?.clipboard.receive(String(decoding: body, as: UTF8.self)) }
         }
         input.onChange = { [weak self] in self?.refresh() }
@@ -130,6 +132,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         every(0.5) { [weak self] in self?.clipboard.poll() }
         every(1) { [weak self] in self?.heartbeat() }
         updater.onChange = { [weak self] in self?.refresh() }
+        updater.onInstalled = {
+            UpdateInstaller.relaunch(Bundle.main.bundleURL)
+            NSApp.terminate(nil)
+        }
+        updater.onProblem = { [weak self] in self?.updateFailed($0) }
         updater.check()
         every(6 * 3600) { [weak self] in self?.updater.check() }
         LoginItem.enableOnFirstRun()
@@ -209,7 +216,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         info("버전: \(Updater.installed)")
         switch updater.state {
-        case .available(let v): action("업데이트 있음: \(v) 받기...", #selector(openUpdate))
+        case .available(let v): action("\(v) 버전으로 업데이트하고 다시 시작", #selector(installUpdate))
+        case .installing(let v): info("\(v) 버전 설치 중")
         case .checking: info("업데이트 확인 중")
         case .current: action("최신 버전입니다. 다시 확인", #selector(checkUpdate))
         case .failed: action("업데이트를 확인하지 못했습니다. 다시 확인", #selector(checkUpdate))
@@ -276,7 +284,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func checkUpdate() { updater.check() }
 
-    @objc private func openUpdate() { NSWorkspace.shared.open(Updater.page) }
+    @objc private func installUpdate() {
+        // A copy that is not in /Applications is a local build.
+        guard Bundle.main.bundlePath == "/Applications/KeyBridge.app" else { NSWorkspace.shared.open(Updater.page); return }
+        updater.install()
+    }
+
+    private func updateFailed(_ problem: String) {
+        let a = NSAlert()
+        a.messageText = "업데이트하지 못했습니다."
+        a.informativeText = problem
+        a.addButton(withTitle: "확인")
+        a.addButton(withTitle: "릴리스 페이지 열기")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(Updater.page) }
+    }
 
     @objc private func openLoginSettings() { LoginItem.openSettings() }
 
@@ -292,7 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run()].allSatisfy { $0 }
+    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run(), MediaTests.run(), UpdateInstaller.selfTest()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }

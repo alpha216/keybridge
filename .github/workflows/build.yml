@@ -28,3 +28,21 @@ jobs:
         with:
           persist-credentials: false
       - run: bash mac/build.sh
+      - name: A fixed certificate gives every build the same identity
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          printf '[req]\ndistinguished_name=d\nx509_extensions=e\nprompt=no\n[d]\nCN=KeyBridge throwaway\n[e]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > c.cnf
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout k.pem -out c.pem -config c.cnf
+          openssl pkcs12 -export -legacy -inkey k.pem -in c.pem -out c.p12 -passout pass:t || openssl pkcs12 -export -inkey k.pem -in c.pem -out c.p12 -passout pass:t
+          cd "$GITHUB_WORKSPACE"
+          bash mac/ci-sign-setup.sh "$RUNNER_TEMP/c.p12" t
+          export KB_KEYCHAIN="$RUNNER_TEMP/kb.keychain-db" KB_SIGN_IDENTITY="$(cat "$RUNNER_TEMP/identity")"
+          bash mac/build.sh
+          R1=$(codesign -d -r- mac/build/KeyBridge.app 2>/dev/null); H1=$(shasum mac/build/KeyBridge.app/Contents/MacOS/KeyBridge)
+          echo 9.9.9 > mac/VERSION
+          bash mac/build.sh
+          R2=$(codesign -d -r- mac/build/KeyBridge.app 2>/dev/null); H2=$(shasum mac/build/KeyBridge.app/Contents/MacOS/KeyBridge)
+          echo "$R1"; echo "$R2"
+          [ "$H1" != "$H2" ] && [ "$R1" = "$R2" ] && grep -q "certificate leaf" <<< "$R1"
+          codesign --verify --strict -R="${R1#*=> }" mac/build/KeyBridge.app && echo "IDENTITY OK"

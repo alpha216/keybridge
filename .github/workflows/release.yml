@@ -1,0 +1,72 @@
+name: release
+# Pushing a tag such as v0.5.0 builds both apps and publishes them, so that the apps can update themselves.
+on:
+  push:
+    tags: ['v[0-9]*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: .\windows\build.cmd
+        shell: cmd
+      - run: .\windows\bin\Tests.exe .\windows\keymap.txt
+        shell: cmd
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: windows/bin/KeyBridge.exe
+          if-no-files-found: error
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and sign
+        env:
+          P12: ${{ secrets.MAC_SIGN_P12 }}
+          PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$P12" ] || { echo "::error::MAC_SIGN_P12 is not set"; exit 1; }
+          printf %s "$P12" | base64 -d > "$RUNNER_TEMP/sign.p12"
+          bash mac/ci-sign-setup.sh "$RUNNER_TEMP/sign.p12" "$PASSWORD"
+          rm "$RUNNER_TEMP/sign.p12"
+          KB_KEYCHAIN="$RUNNER_TEMP/kb.keychain-db" KB_SIGN_IDENTITY="$(cat "$RUNNER_TEMP/identity")" bash mac/build.sh
+          codesign -d -r- mac/build/KeyBridge.app 2>&1 | grep "certificate leaf"
+          ditto -c -k --keepParent mac/build/KeyBridge.app KeyBridge-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: KeyBridge-mac.zip
+          if-no-files-found: error
+  publish:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [ "$TAG" = "v$(tr -d '[:space:]' < mac/VERSION)" ] || { echo "::error::tag and mac/VERSION differ"; exit 1; }
+          cd out
+          sha256sum KeyBridge.exe KeyBridge-mac.zip > SHA256SUMS
+          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "KeyBridge ${TAG#v}" --generate-notes KeyBridge.exe KeyBridge-mac.zip SHA256SUMS
