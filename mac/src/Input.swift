@@ -96,7 +96,6 @@ final class InputController {
     private var tap: CFMachPort?
     private(set) var remote = false
     private var epoch: UInt32 = 0
-    private var park = CGPoint.zero
     private var edgeDisplay = CGRect.zero
     // Keys belong to the side they were pressed on; their release goes there too.
     private var localKeys = Set<Int64>(), remoteKeys = Set<Int64>(), swallowed = Set<Int64>()
@@ -155,11 +154,11 @@ final class InputController {
         remote = true
         epoch &+= 1
         scrollX = 0; scrollY = 0; moveX = 0; moveY = 0
-        park = CGPoint(x: screen.midX, y: screen.midY)
         server.send(Msg.enter, Msg.u32(epoch) + [UInt8(config.edge)] + Msg.u16(Int(max(0, min(1, f)) * 65535)))
         caps.enable()
         CursorHider.set(true)
-        CGWarpMouseCursorPosition(park)
+        // Freeze the cursor where it is. Warping it would add the jump to the next event's
+        // delta, which Windows would take for a move back across the edge.
         CGAssociateMouseAndMouseCursorPosition(0)
         onChange?()
     }
@@ -314,11 +313,6 @@ final class InputController {
         let dx = Int(moveX), dy = Int(moveY)
         moveX -= Double(dx); moveY -= Double(dy)
         if dx != 0 || dy != 0 { server.send(Msg.move, Msg.i16(dx) + Msg.i16(dy)) }
-        let p = event.location
-        if abs(p.x - park.x) > 100 || abs(p.y - park.y) > 100 {
-            CGWarpMouseCursorPosition(park)
-            CGAssociateMouseAndMouseCursorPosition(0)
-        }
         return true
     }
 
