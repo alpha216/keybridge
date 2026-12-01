@@ -83,7 +83,9 @@ final class ClipboardSync {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let config = Config.load()
-    private let server = Server()
+    private let server = Server(devices: DeviceStore(Config.directory.appendingPathComponent("devices.json")))
+    private let pairPanel = PairPanel()
+    private var pairGate = PairGate()
     private let caps = CapsRemap()
     private let updater = Updater()
     private lazy var input = InputController(server: server, caps: caps, config: config)
@@ -102,6 +104,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         item.menu = menu
 
+        server.onPair = { [weak self] r in self?.pair(r) }
+        server.onPairGone = { [weak self] token in self?.pairPanel.withdraw(token) }
         server.onChange = { [weak self] in self?.refresh() }
         server.onDisconnect = { [weak self] in
             self?.input.leave()
@@ -166,6 +170,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(t, forMode: .common)
     }
 
+    private func pair(_ r: PairRequest) {
+        if pairPanel.isOpen { r.answer(.busy); return }
+        if pairGate.blocks(r.address, at: Date()) { r.answer(.denied); return }
+        pairPanel.show(PairRequest(token: r.token, id: r.id, name: r.name, address: r.address, number: r.number) { [weak self] refusal in
+            if refusal == .denied { self?.pairGate.refuse(r.address, at: Date()) }
+            r.answer(refusal)
+        })
+    }
+
     private func sendFiles() {
         guard files.available, let copied = clipboard.takeFiles() else { return }
         files.send(copied.urls) { [weak self] outcome in
@@ -201,8 +214,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         info("주소: \(ProcessInfo.processInfo.hostName)")
         for a in addresses() { info("주소: \(a)") }
         info("포트: \(config.port)")
-        info("페어링 코드: \(KBCrypto.pretty(config.code))")
-        action("페어링 코드 복사", #selector(copyCode))
+        if !server.devices.devices.isEmpty {
+            let allowed = NSMenuItem(title: "허용한 PC", action: nil, keyEquivalent: "")
+            let sub = NSMenu()
+            for (hex, d) in server.devices.devices.sorted(by: { $0.value.name < $1.value.name }) {
+                let i = NSMenuItem(title: "\(d.name) 해제", action: #selector(forgetDevice(_:)), keyEquivalent: "")
+                i.target = self
+                i.representedObject = hex
+                sub.addItem(i)
+            }
+            allowed.submenu = sub
+            menu.addItem(allowed)
+        }
         info("돌아오기: ⌃⌥⌘Esc")
         menu.addItem(.separator())
         let names = ["왼쪽", "오른쪽", "위", "아래"]
@@ -259,10 +282,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return result
     }
 
-    @objc private func copyCode() {
-        let b = NSPasteboard.general
-        b.clearContents()
-        b.setString(KBCrypto.pretty(config.code), forType: .string)
+    @objc private func forgetDevice(_ sender: NSMenuItem) {
+        if let hex = sender.representedObject as? String { server.forget(hex) }
     }
 
     @objc private func setEdge(_ sender: NSMenuItem) {
@@ -314,7 +335,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run(), MediaTests.run(), UpdateInstaller.selfTest()].allSatisfy { $0 }
+    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run(), MediaTests.run(), UpdateInstaller.selfTest(), PairingTests.run()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }

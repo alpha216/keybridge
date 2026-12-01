@@ -9,6 +9,7 @@ enum Msg {
     static let fileHello: UInt8 = 13, fileOk: UInt8 = 14
     static let touchReady: UInt8 = 15, touch: UInt8 = 16
     static let media: UInt8 = 17, mediaReady: UInt8 = 18
+    static let pairHello: UInt8 = 30, pairOk: UInt8 = 31, pairNo: UInt8 = 32
     static let fileOffer: UInt8 = 20, fileEntry: UInt8 = 21, fileData: UInt8 = 22, fileEnd: UInt8 = 23
     static let fileAbort: UInt8 = 24, fileStop: UInt8 = 25
     static let version: UInt8 = 1
@@ -22,10 +23,11 @@ enum Msg {
 
 // One connected Windows PC. Everything runs on the main queue.
 final class Peer {
-    private static let helloLength = 4 + 65 + 16
+    private static let helloLength = 4 + 65 + 16, idLength = 16
     private static let maxFrame = 2 * 1024 * 1024
     private let connection: NWConnection
-    private let code: String
+    private let code: String                     // PCs paired before 0.6.0
+    private let keyFor: (Data) -> Data?
     private var buffer = Data()
     private var keys: (client: Data, server: Data)?
     private var rx: UInt64 = 0
@@ -34,18 +36,24 @@ final class Peer {
     private(set) var name = ""
     private(set) var lastReceived = Date()
     private var closed = false
-    private var handedOver = false
+    private var handedOver = false, asking = false
+    let attempt = UUID()
+    private var pairing: (commit: Data, key: P256.KeyAgreement.PrivateKey, reply: Data)?
+    private var number = ""
+    private(set) var deviceId: Data?
     // Ties a file connection to this one.
     let token = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
 
     var onFiles: ((Data, FileChannel) -> Bool)?
+    var onPair: ((PairRequest) -> Void)?
     var onReady: (() -> Void)?
     var onMessage: ((UInt8, Data) -> Void)?
     var onClose: (() -> Void)?
 
-    init(_ connection: NWConnection, code: String) {
+    init(_ connection: NWConnection, code: String, keyFor: @escaping (Data) -> Data?) {
         self.connection = connection
         self.code = code
+        self.keyFor = keyFor
     }
 
     func start() {
@@ -58,7 +66,7 @@ final class Peer {
         connection.start(queue: .main)
         receive()
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            if let self = self, !self.ready, !self.handedOver { self.close() }
+            if let self = self, !self.ready, !self.handedOver, !self.asking { self.close() }
         }
     }
 
@@ -91,8 +99,7 @@ final class Peer {
 
     private func process() throws {
         if keys == nil {
-            guard let hello = take(Peer.helloLength) else { return }
-            try handshake(hello)
+            guard try begin() else { return }
         }
         while !closed, !handedOver, let keys = keys, buffer.count >= 4 {
             let h = [UInt8](buffer.prefix(4))
@@ -108,20 +115,84 @@ final class Peer {
         }
     }
 
-    private func handshake(_ hello: Data) throws {
-        guard hello.prefix(4) == Data("KBR1".utf8) else { throw CocoaError(.coderInvalidValue) }
+    // true once there are keys.
+    private func begin() throws -> Bool {
+        if let p = pairing {
+            guard let reveal = take(Pairing.revealLength) else { return false }
+            guard Pairing.commit(reveal) == p.commit.dropFirst(4) else { throw CocoaError(.coderInvalidValue) }
+            let theirs = try P256.KeyAgreement.PublicKey(x963Representation: reveal.prefix(65))
+            let zHash = try Peer.agree(p.key, theirs)
+            keys = KBCrypto.derive(psk: Pairing.psk, zHash: zHash, clientHello: p.commit + reveal, serverHello: p.reply)
+            number = Pairing.number(zHash: zHash, clientHello: p.commit + reveal, serverHello: p.reply)
+            return true
+        }
+        guard buffer.count >= 4 else { return false }
+        switch String(decoding: buffer.prefix(4), as: UTF8.self) {
+        case "KBR1":
+            guard let hello = take(Peer.helloLength) else { return false }
+            try handshake(hello, "KBR1", KBCrypto.psk(code))
+        case "KBR2":
+            guard let hello = take(Peer.helloLength + Peer.idLength) else { return false }
+            let id = Data(hello.suffix(Peer.idLength))
+            guard let key = keyFor(id) else {            // not allowed, or not any more
+                connection.send(content: Data("KBRU".utf8) + Data(count: Peer.helloLength - 4), completion: .contentProcessed { [weak self] _ in self?.close() })
+                return false
+            }
+            deviceId = id
+            try handshake(hello, "KBR2", key)
+        case "KBRP":
+            guard let commit = take(Pairing.commitLength) else { return false }
+            let mine = P256.KeyAgreement.PrivateKey()
+            let reply = Data("KBRP".utf8) + mine.publicKey.x963Representation + Peer.random(16)
+            pairing = (commit, mine, reply)
+            connection.send(content: reply, completion: .contentProcessed { _ in })
+            return try begin()
+        default: throw CocoaError(.coderInvalidValue)
+        }
+        return true
+    }
+
+    static func random(_ n: Int) -> Data { Data((0..<n).map { _ in UInt8.random(in: 0...255) }) }
+
+    private static func agree(_ mine: P256.KeyAgreement.PrivateKey, _ theirs: P256.KeyAgreement.PublicKey) throws -> Data {
+        try mine.sharedSecretFromKeyAgreement(with: theirs).withUnsafeBytes { Data(SHA256.hash(data: Data($0))) }
+    }
+
+    private func ask(_ body: Data) {
+        guard !asking, body.count >= 1 + Peer.idLength, body[0] == Msg.version else { close(); return }
+        asking = true
+        var address = "?"
+        if case .hostPort(let host, _) = connection.endpoint { address = String("\(host)".split(separator: "%")[0]) }
+        let id = body.subdata(in: 1..<1 + Peer.idLength)
+        deviceId = id
+        onPair?(PairRequest(token: attempt, id: id, name: Pairing.clean(String(decoding: body.dropFirst(1 + Peer.idLength), as: UTF8.self)),
+                            address: address, number: number) { [weak self] refusal in self?.answer(refusal) })
+    }
+
+    // Set by the owner before it allows the PC.
+    var newKey: Data?
+
+    private func answer(_ refusal: Pairing.Refusal?) {
+        if refusal == nil, let key = newKey { push(Msg.pairOk, [Msg.version] + [UInt8](key)) }
+        else { push(Msg.pairNo, [(refusal ?? .denied).rawValue]) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.close() }      // let it arrive
+    }
+
+    private func handshake(_ hello: Data, _ magic: String, _ psk: Data) throws {
         let theirs = try P256.KeyAgreement.PublicKey(x963Representation: Data(hello[4..<69]))
         let mine = P256.KeyAgreement.PrivateKey()
-        let nonce = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
-        let reply = Data("KBR1".utf8) + mine.publicKey.x963Representation + nonce
-        let shared = try mine.sharedSecretFromKeyAgreement(with: theirs)
-        let zHash = shared.withUnsafeBytes { Data(SHA256.hash(data: Data($0))) }
-        keys = KBCrypto.derive(psk: KBCrypto.psk(code), zHash: zHash, clientHello: hello, serverHello: reply)
+        let reply = Data(magic.utf8) + mine.publicKey.x963Representation + Peer.random(16)
+        keys = KBCrypto.derive(psk: psk, zHash: try Peer.agree(mine, theirs), clientHello: hello, serverHello: reply)
         connection.send(content: reply, completion: .contentProcessed { _ in })
     }
 
     private func handle(_ type: UInt8, _ body: Data) {
         if !ready {
+            // These keys prove nothing about the other side, so all they allow is asking.
+            if pairing != nil {
+                if type == Msg.pairHello { ask(body) }
+                return
+            }
             if type == Msg.fileHello, body.count == 17, body[0] == Msg.version, let keys = keys {
                 let ch = FileChannel(connection, keys: keys, rx: rx, tx: tx, buffer: buffer)
                 handedOver = onFiles?(body.subdata(in: 1..<17), ch) ?? false
@@ -139,7 +210,11 @@ final class Peer {
     }
 
     func send(_ type: UInt8, _ body: [UInt8] = []) {
-        guard ready, let keys = keys, let sealed = try? KBCrypto.seal(keys.server, tx, Data([type] + body)) else { return }
+        if ready { push(type, body) }
+    }
+
+    private func push(_ type: UInt8, _ body: [UInt8]) {
+        guard !closed, let keys = keys, let sealed = try? KBCrypto.seal(keys.server, tx, Data([type] + body)) else { return }
         tx += 1
         connection.send(content: Data(Msg.u32(UInt32(sealed.count))) + sealed, completion: .contentProcessed { _ in })
     }
@@ -154,7 +229,12 @@ final class Server {
     var onMessage: ((UInt8, Data) -> Void)?
     var onDisconnect: (() -> Void)?
     var onFiles: ((FileChannel) -> Void)?
+    var onPair: ((PairRequest) -> Void)?
+    var onPairGone: ((UUID) -> Void)?
     var onChange: (() -> Void)?
+
+    let devices: DeviceStore
+    init(devices: DeviceStore) { self.devices = devices }
 
     func start(port: UInt16, code: String) {
         let tcp = NWProtocolTCP.Options()
@@ -176,7 +256,7 @@ final class Server {
 
     private func accept(_ c: NWConnection, _ code: String) {
         guard pending.count < 4 else { c.cancel(); return }
-        let p = Peer(c, code: code)
+        let p = Peer(c, code: code) { [weak self] id in self?.devices.key(id) }
         let id = ObjectIdentifier(p)
         pending[id] = p
         p.onReady = { [weak self, weak p] in
@@ -191,11 +271,23 @@ final class Server {
         p.onClose = { [weak self, weak p] in
             guard let self = self else { return }
             self.pending[id] = nil
+            if let p = p { self.onPairGone?(p.attempt) }
             if let p = p, self.peer === p {
                 self.peer = nil
                 self.onDisconnect?()
                 self.onChange?()
             }
+        }
+        p.onPair = { [weak self, weak p] r in
+            guard let self = self, let p = p else { return }
+            self.onPair?(PairRequest(token: r.token, id: r.id, name: r.name, address: r.address, number: r.number) { refusal in
+                var refusal = refusal
+                if refusal == nil {
+                    let key = Peer.random(32)
+                    if self.devices.add(r.id, name: r.name, key: key) { p.newKey = key } else { refusal = .denied }
+                }
+                r.answer(refusal)
+            })
         }
         p.onFiles = { [weak self] token, channel in
             guard let self = self else { return false }
@@ -212,4 +304,10 @@ final class Server {
     }
 
     func send(_ type: UInt8, _ body: [UInt8] = []) { peer?.send(type, body) }
+
+    // Takes back what the user allowed.
+    func forget(_ hex: String) {
+        devices.remove(hex)
+        if let id = peer?.deviceId, DeviceStore.hex(id) == hex { peer?.close() }
+    }
 }

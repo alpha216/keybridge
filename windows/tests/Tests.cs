@@ -515,6 +515,136 @@ static class Tests
         Eq("reads a program's version", Updater.Installed, Updater.FileVersion(System.Reflection.Assembly.GetExecutingAssembly().Location));
     }
 
+    static void PairTests(KeyMap map)
+    {
+        byte[] z = Kdf.Sha256(new byte[32]);
+        // The same values are checked in mac/src/Pairing.swift.
+        Eq("number", "147731", Pairing.Number(z, Encoding.ASCII.GetBytes("hello-c"), Encoding.ASCII.GetBytes("hello-s")));
+        Eq("commit", "dbc87a334b18ef363ae042c76933642a119cfe07c24b23a44d452cd8a88c3db4", ToHex(Pairing.Commit(Encoding.ASCII.GetBytes("reveal"))));
+        Eq("pretty", "012 345", Pairing.Pretty("012345"));
+
+        TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        int port = ((IPEndPoint)l.LocalEndpoint).Port;
+        byte[] id = new byte[16], key = new byte[32], saved = null;
+        for (int i = 0; i < 16; i++) id[i] = (byte)(i + 1);
+        for (int i = 0; i < 32; i++) key[i] = (byte)(200 - i);
+        string shown = null, status = "";
+        int shows = 0, closes = 0;
+        Fake f = new Fake();
+        Func<Client> fresh = delegate
+        {
+            Client n = new Client(f, f, map);
+            n.DeviceId = id;
+            n.MachineName = "테스트 PC";
+            n.Paired = delegate(byte[] k) { saved = k; };
+            n.PairNumber = delegate(string s) { if (s == null) closes++; else { shown = s; shows++; } };
+            n.Status = delegate(string s) { status = s; };
+            return n;
+        };
+        Func<byte[], byte[]> known = delegate(byte[] i) { return ToHex(i) == ToHex(id) ? key : null; };
+
+        // Allowed: shows the Mac's number, keeps the key, comes back with it.
+        Client c = fresh();
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            t.ReceiveTimeout = 5000;
+            string number;
+            SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out number);
+            byte[] m = s.Receive();
+            Eq("asks with id and name", ToHex(Msg.Make(Msg.PairHello, Msg.U8(1), id, Encoding.UTF8.GetBytes("테스트 PC"))), ToHex(m));
+            Wait("same number", delegate { return shown == Pairing.Pretty(number); });
+            s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+            using (TcpClient t2 = l.AcceptTcpClient())
+            {
+                Eq("key kept first", ToHex(key), ToHex(saved));
+                SecureChannel s2 = SecureChannel.Accept(t2.GetStream(), known);
+                Eq("comes back", Msg.Hello, s2.Receive()[0]);
+                s2.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
+                Wait("connected", delegate { return status.StartsWith("연결됨"); });
+                Eq("number closed", shows, closes);
+            }
+            c.Stop();
+        }
+
+        // With the key it does not ask at all.
+        int before = shows;
+        c = fresh();
+        c.Start("127.0.0.1", port, Credentials.FromKey(id, key), false);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            Eq("known PC", Msg.Hello, SecureChannel.Accept(t.GetStream(), known).Receive()[0]);
+            c.Stop();
+        }
+        Eq("no question", before, shows);
+
+        // The Mac took it back: stop, and do not ask unless the user pressed connect.
+        c = fresh();
+        c.Start("127.0.0.1", port, Credentials.FromKey(id, key), false);
+        using (TcpClient t = l.AcceptTcpClient())
+            try { SecureChannel.Accept(t.GetStream(), delegate { return null; }); } catch (UnknownDeviceException) { }
+        Wait("says so", delegate { return status.Contains("해제"); });
+        Thread.Sleep(2500);
+        Eq("does not try again", false, l.Pending());
+        Eq("does not ask by itself", before, shows);
+        c = fresh();
+        c.Start("127.0.0.1", port, Credentials.FromKey(id, key), true);
+        using (TcpClient t = l.AcceptTcpClient())
+            try { SecureChannel.Accept(t.GetStream(), delegate { return null; }); } catch (UnknownDeviceException) { }
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            string number;
+            SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out number);
+            s.Receive();
+            saved = null;
+            s.Send(Msg.Make(Msg.PairNo, Msg.U8(Pairing.Denied)));
+            Wait("refused", delegate { return status.Contains("거부"); });
+        }
+        Eq("nothing kept", null, saved);
+        Thread.Sleep(2500);
+        Eq("does not ask again", false, l.Pending());
+
+        // An old Mac closes the connection on the unknown greeting.
+        c = fresh();
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient()) { byte[] b = new byte[36]; t.GetStream().Read(b, 0, 36); }
+        Wait("says to update", delegate { return status.Contains("0.6.0"); });
+
+        // Someone in between with keys of their own: the two numbers differ.
+        string real = null, seen = null;
+        int other = shows;
+        c = fresh();
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            SecureChannel.AcceptPair(t.GetStream(), out seen);
+            TcpListener mac = new TcpListener(IPAddress.Loopback, 0);
+            mac.Start();
+            Thread toMac = new Thread(delegate ()
+            {
+                using (TcpClient x = new TcpClient("127.0.0.1", ((IPEndPoint)mac.LocalEndpoint).Port)) { string n; SecureChannel.Pair(x.GetStream(), out n); }
+            });
+            toMac.Start();
+            using (TcpClient x = mac.AcceptTcpClient()) SecureChannel.AcceptPair(x.GetStream(), out real);
+            toMac.Join();
+            mac.Stop();
+            Wait("the PC shows one", delegate { return shows > other; });
+        }
+        Eq("numbers differ in the middle", true, seen != real);
+        c.Stop();
+
+        // PCs paired before 0.6.0 keep their code.
+        c = fresh();
+        c.Start("127.0.0.1", port, Credentials.FromCode("ABCDEFGHIJKLMNOPQRST"), false);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            Eq("old code still works", Msg.Hello, SecureChannel.Accept(t.GetStream(), "ABCDEFGHIJKLMNOPQRST").Receive()[0]);
+            c.Stop();
+        }
+        l.Stop();
+    }
+
     static void NetworkTests(KeyMap map)
     {
         const string code = "ABCDEFGHIJKLMNOPQRST";
@@ -612,7 +742,7 @@ static class Tests
         CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");

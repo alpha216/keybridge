@@ -14,7 +14,8 @@ namespace KeyBridge
 {
     public sealed class Settings
     {
-        public string Host = "", Code = "";
+        public string Host = "", Code = "";          // Code: paired before 0.6.0
+        public byte[] Id, Key;                        // this PC, and what the Mac gave it
         public int Port = 24900;
         public double Speed = 1.0;
 
@@ -38,27 +39,51 @@ namespace KeyBridge
                     if (k == "host") s.Host = v;
                     else if (k == "port") s.Port = int.Parse(v);
                     else if (k == "speed") s.Speed = double.Parse(v, CultureInfo.InvariantCulture);
-                    else if (k == "code") s.Code = Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(v), null, DataProtectionScope.CurrentUser));
+                    else if (k == "code") s.Code = Encoding.UTF8.GetString(Unprotect(v));
+                    else if (k == "id") s.Id = Convert.FromBase64String(v);
+                    else if (k == "key") s.Key = Unprotect(v);
                 }
                 catch (FormatException) { }
                 catch (CryptographicException) { }
             }
+            if (s.Id != null && s.Id.Length != 16) s.Id = null;
+            if (s.Id == null || (s.Key != null && s.Key.Length != 32)) s.Key = null;
             return s;
+        }
+
+        static byte[] Unprotect(string v) { return ProtectedData.Unprotect(Convert.FromBase64String(v), null, DataProtectionScope.CurrentUser); }
+        static string Protect(byte[] b) { return Convert.ToBase64String(ProtectedData.Protect(b, null, DataProtectionScope.CurrentUser)); }
+
+        // null: this PC was never allowed by a Mac.
+        public Credentials Credentials()
+        {
+            if (Key != null) return KeyBridge.Credentials.FromKey(Id, Key);
+            return Kdf.NormalizeCode(Code).Length == 20 ? KeyBridge.Credentials.FromCode(Code) : null;
         }
 
         public void Save()
         {
-            Directory.CreateDirectory(Dir);
-            byte[] c = ProtectedData.Protect(Encoding.UTF8.GetBytes(Code), null, DataProtectionScope.CurrentUser);
-            File.WriteAllLines(FilePath, new string[] {
-                "host=" + Host, "port=" + Port, "speed=" + Speed.ToString(CultureInfo.InvariantCulture),
-                "code=" + Convert.ToBase64String(c) });
+            lock (this)
+            {
+                Directory.CreateDirectory(Dir);
+                if (Id == null)
+                {
+                    Id = new byte[16];
+                    using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(Id);
+                }
+                List<string> lines = new List<string> {
+                    "host=" + Host, "port=" + Port, "speed=" + Speed.ToString(CultureInfo.InvariantCulture),
+                    "id=" + Convert.ToBase64String(Id) };
+                if (Code.Length > 0) lines.Add("code=" + Protect(Encoding.UTF8.GetBytes(Code)));
+                if (Key != null) lines.Add("key=" + Protect(Key));
+                File.WriteAllLines(FilePath, lines.ToArray());
+            }
         }
     }
 
     sealed class SettingsForm : Form
     {
-        readonly TextBox host = new TextBox(), port = new TextBox(), code = new TextBox(), speed = new TextBox();
+        readonly TextBox host = new TextBox(), port = new TextBox(), speed = new TextBox();
         readonly Settings s;
 
         public SettingsForm(Settings settings)
@@ -74,11 +99,10 @@ namespace KeyBridge
             TableLayoutPanel t = new TableLayoutPanel();
             t.ColumnCount = 2; t.AutoSize = true; t.Padding = new Padding(12);
             Row(t, "맥 주소", host, s.Host);
-            Row(t, "페어링 코드", code, s.Code);
             Row(t, "포트", port, s.Port.ToString());
             Row(t, "마우스 속도", speed, s.Speed.ToString(CultureInfo.InvariantCulture));
             Button ok = new Button();
-            ok.Text = "저장하고 연결"; ok.AutoSize = true; ok.Anchor = AnchorStyles.Right;
+            ok.Text = "연결"; ok.AutoSize = true; ok.Anchor = AnchorStyles.Right;
             ok.Click += delegate { SaveAndClose(); };
             t.Controls.Add(ok); t.SetColumnSpan(ok, 2);
             AcceptButton = ok;
@@ -98,17 +122,50 @@ namespace KeyBridge
             int p; double v;
             string error = null;
             if (host.Text.Trim().Length == 0) error = "맥 주소를 입력하세요.";
-            else if (Kdf.NormalizeCode(code.Text).Length != 20) error = "페어링 코드는 20자리입니다. 맥 메뉴 막대에서 확인하세요.";
             else if (!int.TryParse(port.Text, out p) || p < 1 || p > 65535) error = "포트 번호를 확인하세요.";
             else if (!double.TryParse(speed.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out v) || !(v >= 0.1 && v <= 10)) error = "마우스 속도는 0.1~10 사이입니다.";
             if (error != null) { MessageBox.Show(this, error, Text); return; }
             s.Host = host.Text.Trim();
-            s.Code = Kdf.NormalizeCode(code.Text);
             s.Port = int.Parse(port.Text);
             s.Speed = double.Parse(speed.Text, CultureInfo.InvariantCulture);
             s.Save();
             DialogResult = DialogResult.OK;
             Close();
+        }
+    }
+
+    // The number to compare with the one on the Mac.
+    sealed class NumberForm : Form
+    {
+        public NumberForm(string number, Action cancel)
+        {
+            Text = "KeyBridge 연결";
+            Font = new Font("Malgun Gothic", 10f);
+            AutoScaleMode = AutoScaleMode.Font;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = MinimizeBox = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            TableLayoutPanel t = new TableLayoutPanel();
+            t.ColumnCount = 1; t.AutoSize = true; t.Padding = new Padding(16);
+            t.Controls.Add(Line("맥에 같은 번호가 보이면 맥에서 허용을 누르세요.", 10f));
+            t.Controls.Add(Line(number, 24f));
+            Button b = new Button();
+            b.Text = "취소"; b.AutoSize = true; b.Anchor = AnchorStyles.Right;
+            b.Click += delegate { Close(); };
+            t.Controls.Add(b);
+            Controls.Add(t);
+            FormClosed += delegate { if (cancel != null) cancel(); };
+        }
+
+        static Label Line(string s, float size)
+        {
+            Label l = new Label();
+            l.Text = s; l.AutoSize = true; l.Anchor = AnchorStyles.None;
+            l.Font = new Font("Malgun Gothic", size);
+            l.Margin = new Padding(4, 4, 4, 8);
+            return l;
         }
     }
 
@@ -130,6 +187,7 @@ namespace KeyBridge
         readonly uint excludeFormat = RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         Settings settings = Settings.Load();
         Client client;
+        NumberForm numberForm;
         string lastClip;
         string[] pendingFiles, lastFiles;        // copied here and not sent yet; received from the Mac
         uint pendingSeq;
@@ -167,8 +225,8 @@ namespace KeyBridge
             BeginInvoke((Action)delegate
             {
                 CheckUpdate(false);
-                if (settings.Host.Length == 0 || settings.Code.Length == 0) OpenSettings();
-                else Connect();
+                if (settings.Host.Length == 0 || settings.Credentials() == null) OpenSettings();
+                else Connect(false);
             });
         }
 
@@ -192,17 +250,43 @@ namespace KeyBridge
         void OpenSettings()
         {
             using (SettingsForm f = new SettingsForm(settings))
-                if (f.ShowDialog() == DialogResult.OK) Connect();
+                if (f.ShowDialog() == DialogResult.OK) Connect(true);
         }
 
-        void Connect()
+        // number null closes it.
+        void ShowNumber(Client c, string number)
+        {
+            NumberForm open = numberForm;
+            numberForm = null;
+            if (open != null) open.Close();
+            if (number == null || client != c) return;
+            NumberForm f = null;
+            f = new NumberForm(number, delegate
+            {
+                if (numberForm != f) return;         // closed by us
+                numberForm = null;
+                c.Stop();
+                SetStatus("연결을 취소했습니다");
+            });
+            numberForm = f;
+            f.Show();
+            f.Activate();
+        }
+
+        // asked: the user pressed connect, so the Mac may be asked.
+        void Connect(bool asked)
         {
             if (client != null) client.Stop();
+            ShowNumber(null, null);
+            if (settings.Id == null) settings.Save();
             Injector inj = new Injector();
             Client c = new Client(inj, inj, LoadMap());
             client = c;
             inj.Locked = delegate { c.ReturnToMac(); };
             c.MouseSpeed = settings.Speed;
+            c.DeviceId = settings.Id;
+            c.Paired = delegate(byte[] key) { settings.Key = key; settings.Code = ""; settings.Save(); };
+            c.PairNumber = delegate(string n) { Ui(delegate { ShowNumber(c, n); }); };
             c.Touchpad = new Touchpad();
             c.Status = delegate(string s) { Ui(delegate { if (client == c) SetStatus(s); }); };
             c.ClipReceived = delegate(string s) { Ui(delegate { SetClip(s); }); };
@@ -215,7 +299,7 @@ namespace KeyBridge
                 l.Received = delegate(string[] paths) { Ui(delegate { if (client == c) SetFiles(paths); }); };
                 l.Notice = delegate(string s) { Ui(delegate { Balloon(s); }); };
             };
-            c.Start(settings.Host, settings.Port, settings.Code);
+            c.Start(settings.Host, settings.Port, settings.Credentials(), asked);
         }
 
         void Ui(Action a)

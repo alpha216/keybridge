@@ -144,6 +144,39 @@ namespace KeyBridge
         }
     }
 
+    // The Mac does not know this PC, or not any more.
+    public sealed class UnknownDeviceException : IOException
+    {
+        public UnknownDeviceException() : base("맥이 이 PC를 모릅니다") { }
+    }
+
+    // What this PC proves itself with: the key the Mac gave it, or the code from before 0.6.0.
+    public sealed class Credentials
+    {
+        public readonly byte[] Psk, Id;          // Id null: pairing code
+        Credentials(byte[] psk, byte[] id) { Psk = psk; Id = id; }
+        public static Credentials FromCode(string code) { return new Credentials(Kdf.Psk(code), null); }
+        public static Credentials FromKey(byte[] id, byte[] key) { return new Credentials(key, id); }
+    }
+
+    // First connection: see mac/src/Pairing.swift, which this must match.
+    public static class Pairing
+    {
+        public const int CommitLen = 4 + 32, RevealLen = 65 + 16;
+        public const byte Denied = 1, TimedOut = 2, Busy = 3;
+        public static readonly byte[] Psk = Kdf.Sha256(Encoding.ASCII.GetBytes("keybridge-pair-v1"));
+
+        public static byte[] Commit(byte[] reveal) { return Kdf.Sha256(Kdf.Concat(Encoding.ASCII.GetBytes("keybridge-commit-v1"), reveal)); }
+
+        public static string Number(byte[] zHash, byte[] clientHello, byte[] serverHello)
+        {
+            byte[] h = Kdf.Sha256(Kdf.Concat(Encoding.ASCII.GetBytes("keybridge-sas-v1"), zHash, clientHello, serverHello));
+            return (Msg.GetU32(h, 0) % 1000000).ToString("D6");
+        }
+
+        public static string Pretty(string n) { return n.Substring(0, 3) + " " + n.Substring(3); }
+    }
+
     // Ephemeral P-256 + pairing code (pre-shared key), then AES-GCM frames with counter nonces.
     public sealed class SecureChannel : IDisposable
     {
@@ -156,27 +189,99 @@ namespace KeyBridge
 
         SecureChannel(Stream s) { stream = s; }
 
-        public static SecureChannel Connect(Stream s, string code) { return Handshake(s, code, true); }
-        public static SecureChannel Accept(Stream s, string code) { return Handshake(s, code, false); }
+        public static SecureChannel Connect(Stream s, string code) { return Connect(s, Credentials.FromCode(code)); }
+        public static SecureChannel Connect(Stream s, Credentials c) { return Handshake(s, c, null, true); }
+        // The Mac's side, for tests.
+        public static SecureChannel Accept(Stream s, string code) { return Handshake(s, Credentials.FromCode(code), null, false); }
+        public static SecureChannel Accept(Stream s, Func<byte[], byte[]> keyOf) { return Handshake(s, null, keyOf, false); }
 
-        static SecureChannel Handshake(Stream s, string code, bool client)
+        static byte[] Random16()
+        {
+            byte[] b = new byte[16];
+            using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(b);
+            return b;
+        }
+
+        static byte[] Point(ECDiffieHellman ec)
+        {
+            ECParameters p = ec.ExportParameters(false);
+            return Kdf.Concat(new byte[] { 4 }, p.Q.X, p.Q.Y);
+        }
+
+        static SecureChannel Make(Stream s, byte[] psk, byte[] z, byte[] clientHello, byte[] serverHello, bool client)
+        {
+            byte[][] k = Kdf.Derive(psk, z, clientHello, serverHello);
+            SecureChannel ch = new SecureChannel(s);
+            ch.tx = new AesGcm(client ? k[0] : k[1]);
+            ch.rx = new AesGcm(client ? k[1] : k[0]);
+            return ch;
+        }
+
+        // Nobody is authenticated yet. number is for the user to compare with the Mac.
+        public static SecureChannel Pair(Stream s, out string number)
         {
             using (ECDiffieHellman ec = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
             {
-                ECParameters p = ec.ExportParameters(false);
-                byte[] nonce = new byte[16];
-                using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(nonce);
-                byte[] mine = Kdf.Concat(Encoding.ASCII.GetBytes("KBR1"), new byte[] { 4 }, p.Q.X, p.Q.Y, nonce);
-                byte[] theirs;
-                if (client) { s.Write(mine, 0, mine.Length); theirs = ReadExact(s, HelloLen); }
-                else { theirs = ReadExact(s, HelloLen); s.Write(mine, 0, mine.Length); }
-                if (Encoding.ASCII.GetString(theirs, 0, 4) != "KBR1" || theirs[4] != 4) throw new IOException("KeyBridge 서버가 아닙니다");
+                byte[] reveal = Kdf.Concat(Point(ec), Random16());
+                byte[] commit = Kdf.Concat(Encoding.ASCII.GetBytes("KBRP"), Pairing.Commit(reveal));
+                s.Write(commit, 0, commit.Length);
+                byte[] theirs = ReadExact(s, HelloLen);
+                if (Encoding.ASCII.GetString(theirs, 0, 4) != "KBRP" || theirs[4] != 4) throw new IOException("KeyBridge 서버가 아닙니다");
+                s.Write(reveal, 0, reveal.Length);
+                byte[] z = SharedHash(ec, theirs, 5), client = Kdf.Concat(commit, reveal);
+                number = Pairing.Number(z, client, theirs);
+                return Make(s, Pairing.Psk, z, client, theirs, true);
+            }
+        }
+
+        // The Mac's side of Pair, for tests.
+        public static SecureChannel AcceptPair(Stream s, out string number)
+        {
+            using (ECDiffieHellman ec = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
+            {
+                byte[] commit = ReadExact(s, Pairing.CommitLen);
+                byte[] mine = Kdf.Concat(Encoding.ASCII.GetBytes("KBRP"), Point(ec), Random16());
+                s.Write(mine, 0, mine.Length);
+                byte[] reveal = ReadExact(s, Pairing.RevealLen), want = Pairing.Commit(reveal);
+                for (int i = 0; i < 32; i++) if (commit[4 + i] != want[i]) throw new CryptographicException("commit");
+                byte[] z = SharedHash(ec, reveal, 1), client = Kdf.Concat(commit, reveal);
+                number = Pairing.Number(z, client, mine);
+                return Make(s, Pairing.Psk, z, client, mine, false);
+            }
+        }
+
+        // keyOf is the Mac's list of PCs: an id gives its key or null.
+        static SecureChannel Handshake(Stream s, Credentials c, Func<byte[], byte[]> keyOf, bool client)
+        {
+            using (ECDiffieHellman ec = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256))
+            {
+                string magic = client ? (c.Id == null ? "KBR1" : "KBR2") : (keyOf == null ? "KBR1" : "KBR2");
+                byte[] head = Kdf.Concat(Encoding.ASCII.GetBytes(magic), Point(ec), Random16());
+                byte[] psk = c == null ? null : c.Psk, mine, theirs;
+                if (client)
+                {
+                    mine = c.Id == null ? head : Kdf.Concat(head, c.Id);
+                    s.Write(mine, 0, mine.Length);
+                    theirs = ReadExact(s, HelloLen);
+                    if (Encoding.ASCII.GetString(theirs, 0, 4) == "KBRU") throw new UnknownDeviceException();
+                }
+                else
+                {
+                    theirs = ReadExact(s, HelloLen + (keyOf == null ? 0 : 16));
+                    mine = head;
+                    if (keyOf != null)
+                    {
+                        byte[] id = new byte[16];
+                        Buffer.BlockCopy(theirs, HelloLen, id, 0, 16);
+                        psk = keyOf(id);
+                        if (psk == null) mine = Kdf.Concat(Encoding.ASCII.GetBytes("KBRU"), new byte[HelloLen - 4]);
+                    }
+                    s.Write(mine, 0, mine.Length);
+                    if (psk == null) throw new UnknownDeviceException();
+                }
+                if (Encoding.ASCII.GetString(theirs, 0, 4) != magic || theirs[4] != 4) throw new IOException("KeyBridge 서버가 아닙니다");
                 byte[] z = SharedHash(ec, theirs, 5);
-                byte[][] k = Kdf.Derive(Kdf.Psk(code), z, client ? mine : theirs, client ? theirs : mine);
-                SecureChannel ch = new SecureChannel(s);
-                ch.tx = new AesGcm(client ? k[0] : k[1]);
-                ch.rx = new AesGcm(client ? k[1] : k[0]);
-                return ch;
+                return Make(s, psk, z, client ? mine : theirs, client ? theirs : mine, client);
             }
         }
 
@@ -234,6 +339,7 @@ namespace KeyBridge
     {
         public const byte Hello = 1, HelloOk = 2, Enter = 3, Leave = 4, Move = 5, Button = 6,
             Wheel = 7, Key = 8, Clip = 9, Ping = 10, Pong = 11, Return = 12, FileHello = 13, FileOk = 14, TouchReady = 15, Touch = 16, Media = 17, MediaReady = 18,
+            PairHello = 30, PairOk = 31, PairNo = 32,
             FileOffer = 20, FileEntry = 21, FileData = 22, FileEnd = 23, FileAbort = 24, FileStop = 25;
         public const byte Version = 1, CanShareFiles = 1;
 

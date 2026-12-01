@@ -331,7 +331,8 @@ namespace KeyBridge
         }
 
         readonly object gate = new object();
-        readonly string host, code, root;
+        readonly string host, root;
+        readonly Credentials credentials;
         readonly int port;
         readonly byte[] token;
         TcpClient tcp;
@@ -349,9 +350,9 @@ namespace KeyBridge
         public Action<string[]> Received = delegate { };
         public Action<string> Notice = delegate { };
 
-        public FileLink(string host, int port, string code, byte[] token, string root)
+        public FileLink(string host, int port, Credentials credentials, byte[] token, string root)
         {
-            this.host = host; this.port = port; this.code = code; this.token = token; this.root = root;
+            this.host = host; this.port = port; this.credentials = credentials; this.token = token; this.root = root;
         }
 
         public bool Ready { get { lock (gate) return channel != null; } }
@@ -406,7 +407,7 @@ namespace KeyBridge
                 c.NoDelay = true;
                 c.ReceiveTimeout = 5000;
                 c.SendTimeout = 60000;
-                ch = SecureChannel.Connect(c.GetStream(), code);
+                ch = SecureChannel.Connect(c.GetStream(), credentials);
                 ch.Send(Msg.Make(Msg.FileHello, Msg.U8(Msg.Version), token));
                 if (ch.Receive()[0] != Msg.FileOk) throw new IOException("refused");
                 c.ReceiveTimeout = 0;                // idle most of the time; Client stops it with the control connection

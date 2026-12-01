@@ -109,6 +109,10 @@ namespace KeyBridge
         bool touching, padOpen;                          // the Mac was told; the device works right now
         long padRetry;
         double restX, restY;
+        public string MachineName = Environment.MachineName;
+        public byte[] DeviceId = new byte[16];
+        public Action<byte[]> Paired = delegate { };         // the key to keep; called before it is used
+        public Action<string> PairNumber = delegate { };     // to show; null when the question is over
 
         public Client(IOutput output, IPointer p, KeyMap map)
         {
@@ -119,14 +123,17 @@ namespace KeyBridge
 
         public void SetMap(KeyMap m) { lock (gate) { mapper.ReleaseAll(); mapper.Map = m; } }
 
-        public void Start(string host, int port, string code)
+        public void Start(string host, int port, string code) { Start(host, port, Credentials.FromCode(code), false); }
+
+        // mayAsk: the user wants to connect, so the Mac may be asked when it does not know this PC.
+        public void Start(string host, int port, Credentials credentials, bool mayAsk)
         {
-            Thread t = new Thread(delegate () { Loop(host, port, code); });
+            Thread t = new Thread(delegate () { Loop(host, port, credentials, mayAsk); });
             t.IsBackground = true;
             t.Start();
         }
 
-        void Loop(string host, int port, string code)
+        void Loop(string host, int port, Credentials credentials, bool mayAsk)
         {
             while (!stop)
             {
@@ -134,20 +141,81 @@ namespace KeyBridge
                 try
                 {
                     Status("연결하는 중: " + host);
-                    RunOnce(host, port, code, ref paired);
+                    if (credentials == null)
+                    {
+                        if (!mayAsk) { Status("설정에서 연결을 눌러 주세요"); return; }
+                        mayAsk = false;                          // asks once; the user may press again
+                        credentials = Ask(host, port);
+                        if (credentials == null) return;
+                        continue;
+                    }
+                    RunOnce(host, port, credentials, ref paired);
                 }
                 catch (Exception e)
                 {
                     if (stop) break;
+                    bool refused = !paired && (e is UnknownDeviceException || (credentials != null && credentials.Id == null && (e is CryptographicException || e is EndOfStreamException)));
+                    if (refused && mayAsk) { credentials = null; continue; }
+                    if (e is UnknownDeviceException) { Status("맥에서 허용이 해제됐습니다. 설정에서 연결을 눌러 주세요"); return; }
+                    if (credentials == null) { Status("연결 실패: " + e.Message); return; }
                     Status(paired ? "연결 끊김, 다시 시도합니다"
-                        : (e is CryptographicException || e is EndOfStreamException) ? "연결 거부: 페어링 코드를 확인하세요"
+                        : (e is CryptographicException || e is EndOfStreamException) ? "연결 거부: 설정에서 연결을 눌러 주세요 (페어링 코드가 맞지 않습니다)"
                         : "연결 실패: " + e.Message);
                 }
                 for (int i = 0; i < 20 && !stop; i++) Thread.Sleep(100);
             }
         }
 
-        void RunOnce(string host, int port, string code, ref bool paired)
+        // Asks the Mac's user. null when the answer is no; then the status says why.
+        Credentials Ask(string host, int port)
+        {
+            TcpClient c = new TcpClient();
+            SecureChannel ch = null;
+            try
+            {
+                lock (gate) { if (stop) return null; tcp = c; }
+                IAsyncResult ar = c.BeginConnect(host, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new IOException("응답이 없습니다");
+                c.EndConnect(ar);
+                c.NoDelay = true;
+                c.ReceiveTimeout = 5000;
+                c.SendTimeout = 3000;
+                string number;
+                try { ch = SecureChannel.Pair(c.GetStream(), out number); }
+                catch (IOException) { throw new IOException("맥의 KeyBridge가 0.6.0 이상인지 확인하세요"); }
+                ch.Send(Msg.Make(Msg.PairHello, Msg.U8(Msg.Version), DeviceId, Encoding.UTF8.GetBytes(MachineName)));
+                c.ReceiveTimeout = 75000;                        // the Mac gives its user 60 s
+                PairNumber(Pairing.Pretty(number));
+                Status("맥에서 허용을 눌러 주세요. 확인 번호: " + Pairing.Pretty(number));
+                byte[] m = ch.Receive();
+                if (m[0] == Msg.PairOk && m.Length == 34 && m[1] == Msg.Version)
+                {
+                    byte[] key = new byte[32];
+                    Buffer.BlockCopy(m, 2, key, 0, 32);
+                    Paired(key);
+                    return Credentials.FromKey(DeviceId, key);
+                }
+                byte why = m[0] == Msg.PairNo && m.Length > 1 ? m[1] : (byte)0;
+                Status(why == Pairing.TimedOut ? "맥에서 응답이 없었습니다. 다시 연결을 눌러 주세요"
+                    : why == Pairing.Busy ? "맥이 다른 연결 요청을 확인하는 중입니다"
+                    : "맥에서 연결을 거부했습니다");
+                return null;
+            }
+            catch (Exception e)
+            {
+                if (!stop) Status("연결 실패: " + e.Message);
+                return null;
+            }
+            finally
+            {
+                PairNumber(null);
+                lock (gate) tcp = null;
+                c.Close();
+                if (ch != null) ch.Dispose();
+            }
+        }
+
+        void RunOnce(string host, int port, Credentials credentials, ref bool paired)
         {
             TcpClient c = new TcpClient();
             SecureChannel ch = null;
@@ -161,8 +229,8 @@ namespace KeyBridge
                 c.NoDelay = true;
                 c.ReceiveTimeout = 5000;
                 c.SendTimeout = 3000;
-                ch = SecureChannel.Connect(c.GetStream(), code);
-                ch.Send(Msg.Make(Msg.Hello, Msg.U8(Msg.Version), Encoding.UTF8.GetBytes(Environment.MachineName)));
+                ch = SecureChannel.Connect(c.GetStream(), credentials);
+                ch.Send(Msg.Make(Msg.Hello, Msg.U8(Msg.Version), Encoding.UTF8.GetBytes(MachineName)));
                 byte[] ok = ch.Receive();
                 if (ok[0] != Msg.HelloOk || ok[1] != Msg.Version) throw new IOException("버전이 다릅니다");
                 paired = true;
@@ -171,7 +239,7 @@ namespace KeyBridge
                 {
                     byte[] token = new byte[16];
                     Buffer.BlockCopy(ok, 3, token, 0, 16);
-                    link = new FileLink(host, port, code, token, FileRoot);
+                    link = new FileLink(host, port, credentials, token, FileRoot);
                     FilesConnecting(link);
                     lock (gate) files = link;
                     link.Start();

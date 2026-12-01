@@ -44,11 +44,6 @@ enum KBCrypto {
         return String((0..<20).map { _ in alphabet.randomElement()! })   // system CSPRNG, 100 bits
     }
 
-    static func pretty(_ code: String) -> String {
-        let c = Array(code)
-        return stride(from: 0, to: c.count, by: 5).map { String(c[$0..<min($0 + 5, c.count)]) }.joined(separator: "-")
-    }
-
     // Vector produced by the Windows implementation's tests.
     static func selfTest() -> Bool {
         func hex(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined() }
