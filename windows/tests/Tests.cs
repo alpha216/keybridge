@@ -168,8 +168,6 @@ static class Tests
         failed++; Console.WriteLine("FAIL timeout: " + what);
     }
 
-    static string ToHex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
-
     static byte[] Offer(long total, uint count) { return Msg.Make(Msg.FileOffer, Msg.U32(9), Msg.U64(total), Msg.U32(count)); }
 
     static byte[] Entry(string path, long size)
