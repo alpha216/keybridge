@@ -587,6 +587,7 @@ static class Tests
             Wait("either order", delegate { return saved != null; });
             c.Stop();
         }
+        Thread.Sleep(500);                           // it may already have come back with the key
         while (l.Pending()) l.AcceptTcpClient().Close();
 
         // Never confirmed here, as when a machine plays the Mac: nothing is kept.

@@ -232,7 +232,7 @@ namespace KeyBridge
             FileLink link = null;
             try
             {
-                lock (gate) tcp = c;
+                lock (gate) { if (stop) return; tcp = c; }
                 IAsyncResult ar = c.BeginConnect(host, port, null, null);
                 if (!ar.AsyncWaitHandle.WaitOne(5000)) throw new IOException("응답이 없습니다");
                 c.EndConnect(ar);
