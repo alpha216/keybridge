@@ -40,6 +40,8 @@ namespace KeyBridge
         {
             public uint Thread, Process;
             public Placement Original;
+            public Rectangle OriginalBounds;
+            public bool OriginallyMaximized;
             public Rectangle Arranged;
             public bool Maximized;
         }
@@ -77,15 +79,18 @@ namespace KeyBridge
         {
             if (window == IntPtr.Zero || !IsWindowVisible(window) || IsIconic(window) || IsHungAppWindow(window)) return;
             int style = GetWindowLong(window, -16);
-            if ((style & Caption) != Caption || (GetWindowLong(window, -20) & ToolWindow) != 0) return;
+            bool resizable = (style & ThickFrame) != 0;
+            // An app can draw its own title bar and retain the native sizing border.
+            if ((!resizable && (style & Caption) != Caption) || (GetWindowLong(window, -20) & ToolWindow) != 0) return;
             bool moveDisplay = action == WindowAction.NextDisplay || action == WindowAction.PreviousDisplay;
-            if ((style & ThickFrame) == 0 && action != WindowAction.Center && action != WindowAction.Restore && !moveDisplay) return;
+            if (!resizable && action != WindowAction.Center && action != WindowAction.Restore && !moveDisplay) return;
 
             uint process;
             uint thread = GetWindowThreadProcessId(window, out process);
             Placement original = new Placement { Length = Marshal.SizeOf(typeof(Placement)) };
             Rect bounds;
             if (thread == 0 || !GetWindowPlacement(window, ref original) || !GetWindowRect(window, out bounds)) return;
+            Rectangle originalBounds = bounds.Bounds;
             bool maximized = IsZoomed(window);
             History saved;
             if (history.TryGetValue(window, out saved) &&
@@ -96,7 +101,16 @@ namespace KeyBridge
             }
             if (action == WindowAction.Restore)
             {
-                if (saved != null && SetWindowPlacement(window, ref saved.Original)) history.Remove(window);
+                if (saved == null) return;
+                bool restored;
+                if (saved.OriginallyMaximized) restored = SetWindowPlacement(window, ref saved.Original);
+                else
+                {
+                    // Windows snap can leave the placement pointing at the unsnapped bounds.
+                    if (maximized) ShowWindow(window, ShowRestore);
+                    restored = PositionWindow(window, saved.OriginalBounds);
+                }
+                if (restored) history.Remove(window);
                 return;
             }
 
@@ -130,11 +144,11 @@ namespace KeyBridge
                 if (DwmGetWindowAttribute(window, 9, out frame, Marshal.SizeOf(typeof(Rect))) != 0 ||
                     !bounds.Bounds.Contains(frame.Bounds) || frame.Bounds.IsEmpty) frame = bounds;
                 Rectangle target = moveDisplay
-                    ? MoveBetween(frame.Bounds, source.WorkingArea, destination.WorkingArea, (style & ThickFrame) != 0)
+                    ? MoveBetween(frame.Bounds, source.WorkingArea, destination.WorkingArea, resizable)
                     : Target(action, frame.Bounds, source.WorkingArea);
                 Rectangle outer = Rectangle.FromLTRB(target.Left + bounds.Left - frame.Left, target.Top + bounds.Top - frame.Top,
                     target.Right + bounds.Right - frame.Right, target.Bottom + bounds.Bottom - frame.Bottom);
-                if (!SetWindowPos(window, IntPtr.Zero, outer.X, outer.Y, outer.Width, outer.Height, KeepZOrder | NoActivate))
+                if (!PositionWindow(window, outer))
                 {
                     if (maximized) SetWindowPlacement(window, ref original);
                     return;
@@ -150,11 +164,20 @@ namespace KeyBridge
                     using (var entries = history.Keys.GetEnumerator()) { entries.MoveNext(); entry = entries.Current; }
                     history.Remove(entry);
                 }
-                saved = new History { Thread = thread, Process = process, Original = original };
+                saved = new History
+                {
+                    Thread = thread, Process = process, Original = original,
+                    OriginalBounds = originalBounds, OriginallyMaximized = maximized
+                };
                 history[window] = saved;
             }
             saved.Arranged = bounds.Bounds;
             saved.Maximized = IsZoomed(window);
+        }
+
+        static bool PositionWindow(IntPtr window, Rectangle bounds)
+        {
+            return SetWindowPos(window, IntPtr.Zero, bounds.X, bounds.Y, bounds.Width, bounds.Height, KeepZOrder | NoActivate);
         }
 
         static Screen AdjacentScreen(Screen source, int step)
