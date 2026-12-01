@@ -716,19 +716,20 @@ static class Tests
     static void PipeTests(string work)
     {
         System.Security.Principal.SecurityIdentifier me = System.Security.Principal.WindowsIdentity.GetCurrent().User;
+        string pipeName = "KeyBridge.Test." + Guid.NewGuid().ToString("N");
         string status = null, clip = null, version = null;
         string[] got = null;
         int left = 0;
-        AgentLink link = new AgentLink(Path.Combine(work, "relay"));
+        AgentLink link = new AgentLink(Path.Combine(work, "relay"), delegate { return FramedPipe.Dial(pipeName, 2000, me); });
         link.Status = delegate(string s) { status = s; };
         link.ClipReceived = delegate(string s) { clip = s; };
         link.AgentVersion = delegate(string s) { version = s; };
         link.LeftWindows = delegate { left++; };
         link.FilesConnecting = delegate(FileLink l) { l.Received = delegate(string[] p) { got = p; }; };
-        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(PipeNames.User, me))
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(pipeName, me))
         {
             bool second = false;
-            try { FramedPipe.Listen(PipeNames.User, me).Dispose(); } catch (Exception) { second = true; }
+            try { FramedPipe.Listen(pipeName, me).Dispose(); } catch (Exception) { second = true; }
             Eq("the name cannot be shared", true, second);
             link.Start();
             server.WaitForConnection();
@@ -769,7 +770,7 @@ static class Tests
             }
         }
         Wait("notices that the agent is gone", delegate { return status == "서비스에 연결하는 중"; });
-        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(PipeNames.User, me))
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(pipeName, me))
         {
             server.WaitForConnection();
             using (FramedPipe p = new FramedPipe(server))
@@ -781,8 +782,8 @@ static class Tests
         link.Stop();
 
         // A reader that does nothing must not hold up the sender of short messages.
-        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen("KeyBridge.Test", me))
-        using (FramedPipe c = FramedPipe.Dial("KeyBridge.Test", 2000))
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(pipeName, me))
+        using (FramedPipe c = FramedPipe.Dial(pipeName, 2000, me))
         {
             server.WaitForConnection();
             using (FramedPipe p = new FramedPipe(server))
@@ -791,6 +792,17 @@ static class Tests
                 for (int i = 0; i < 5000; i++) p.Send(PipeMsg.Clip, new byte[1000]);
                 Eq("never blocks", true, w.ElapsedMilliseconds < 2000);
             }
+        }
+
+        // The isolated fixture is owned by this test account rather than the expected identity.
+        System.Security.Principal.SecurityIdentifier other = new System.Security.Principal.SecurityIdentifier(
+            System.Security.Principal.WellKnownSidType.NullSid, null);
+        using (System.IO.Pipes.NamedPipeServerStream server = FramedPipe.Listen(pipeName, me))
+        {
+            bool rejected = false;
+            try { FramedPipe.Dial(pipeName, 2000, other).Dispose(); }
+            catch (UnauthorizedAccessException) { rejected = true; }
+            Eq("rejects a pipe with the wrong owner", true, rejected);
         }
     }
 

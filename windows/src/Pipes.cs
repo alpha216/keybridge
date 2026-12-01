@@ -34,6 +34,8 @@ namespace KeyBridge
     public sealed class FramedPipe : IDisposable
     {
         const int Limit = 2 * 1024 * 1024;
+        static readonly SecurityIdentifier SystemOwner = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+        const PipeAccessRights ClientAccess = PipeAccessRights.ReadWrite | PipeAccessRights.ReadPermissions;
         readonly PipeStream pipe;
         // Short messages never wait for files, and a stuck reader never blocks the thread that moves the pointer.
         readonly BlockingCollection<byte[]> urgent = new BlockingCollection<byte[]>(1000), bulk = new BlockingCollection<byte[]>(16);
@@ -127,19 +129,30 @@ namespace KeyBridge
         public static NamedPipeServerStream Listen(string name, SecurityIdentifier who)
         {
             PipeSecurity s = new PipeSecurity();
+            // The production listener runs as SYSTEM. Set the owner explicitly for the client to verify.
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) s.SetOwner(identity.User);
             s.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
-            s.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), PipeAccessRights.FullControl, AccessControlType.Allow));
-            s.AddAccessRule(new PipeAccessRule(who, PipeAccessRights.ReadWrite, AccessControlType.Allow));
+            s.AddAccessRule(new PipeAccessRule(SystemOwner, PipeAccessRights.FullControl, AccessControlType.Allow));
+            s.AddAccessRule(new PipeAccessRule(who, ClientAccess, AccessControlType.Allow));
             return new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 65536, 65536, s);
         }
 
         // The other side learns who this is but cannot act as this user.
-        public static FramedPipe Dial(string name, int ms)
+        public static FramedPipe Dial(string name, int ms) { return Dial(name, ms, SystemOwner); }
+
+        internal static FramedPipe Dial(string name, int ms, SecurityIdentifier expectedOwner)
         {
-            NamedPipeClientStream p = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-            try { p.Connect(ms); }
+            NamedPipeClientStream p = new NamedPipeClientStream(".", name, ClientAccess | PipeAccessRights.Synchronize,
+                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
+            try
+            {
+                p.Connect(ms);
+                // Check the connected handle before a FramedPipe can read or write any messages.
+                if (!expectedOwner.Equals(p.GetAccessControl().GetOwner(typeof(SecurityIdentifier))))
+                    throw new UnauthorizedAccessException("KeyBridge pipe is not owned by the expected account");
+                return new FramedPipe(p);
+            }
             catch (Exception) { p.Dispose(); throw; }
-            return new FramedPipe(p);
         }
     }
 
@@ -165,6 +178,7 @@ namespace KeyBridge
     {
         readonly object gate = new object();
         readonly string root;
+        readonly Func<FramedPipe> dial;
         FramedPipe pipe;
         RelayFrames relay;
         bool relayTaken;
@@ -174,7 +188,13 @@ namespace KeyBridge
         public Action LeftWindows = delegate { };
         public Action<FileLink> FilesConnecting = delegate { };
 
-        public AgentLink(string root) { this.root = root; }
+        public AgentLink(string root) : this(root, delegate { return FramedPipe.Dial(PipeNames.User, 2000); }) { }
+
+        internal AgentLink(string root, Func<FramedPipe> dial)
+        {
+            this.root = root;
+            this.dial = dial;
+        }
 
         public void Start()
         {
@@ -229,7 +249,7 @@ namespace KeyBridge
                 FramedPipe p = null;
                 try
                 {
-                    p = FramedPipe.Dial(PipeNames.User, 2000);
+                    p = dial();
                     lock (gate) pipe = p;
                     byte[] m;
                     while (!stop && (m = p.Receive()) != null) Handle(p, m);
