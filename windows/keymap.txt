@@ -1,0 +1,69 @@
+# KeyBridge 키 매핑 (왼쪽: 맥 키, 오른쪽: 윈도우 키)
+#
+# 여기 없는 조합은 기본 규칙을 따릅니다: cmd -> ctrl, ctrl -> ctrl, opt -> alt
+# 맨 앞의 ~ 는 Shift를 같이 눌러도 적용하고 Shift를 그대로 전달한다는 뜻입니다.
+# 쉼표로 여러 키를 차례로 누를 수 있습니다.
+# 동작: @apptab @minimize @lock @hangul @capslock
+# 고친 뒤 트레이 메뉴에서 "키 매핑 다시 읽기"를 누르세요.
+
+[global]
+cmd+tab = @apptab
+cmd+shift+tab = @apptab
+cmd+q = alt+f4
+cmd+m = @minimize
+cmd+h = @minimize
+cmd+space = win+s
+cmd+shift+z = ctrl+y
+ctrl+cmd+q = @lock
+ctrl+cmd+space = win+period
+ctrl+cmd+f = f11
+cmd+opt+esc = ctrl+shift+esc
+
+# 커서 이동과 삭제
+~cmd+left = home
+~cmd+right = end
+~cmd+up = ctrl+home
+~cmd+down = ctrl+end
+~opt+left = ctrl+left
+~opt+right = ctrl+right
+opt+backspace = ctrl+backspace
+opt+delete = ctrl+delete
+cmd+backspace = shift+home, delete
+
+# 찾기와 탭
+cmd+g = f3
+cmd+shift+g = shift+f3
+cmd+shift+lbracket = ctrl+shift+tab
+cmd+shift+rbracket = ctrl+tab
+cmd+opt+left = ctrl+shift+tab
+cmd+opt+right = ctrl+tab
+cmd+opt+i = ctrl+shift+i
+
+# 화면 캡처
+cmd+shift+3 = win+printscreen
+cmd+shift+4 = win+shift+s
+cmd+shift+5 = win+shift+s
+
+# 작업 보기와 가상 데스크톱
+ctrl+up = win+tab
+ctrl+left = win+ctrl+left
+ctrl+right = win+ctrl+right
+
+[app: windowsterminal.exe, cmd.exe, powershell.exe, pwsh.exe, conhost.exe, wezterm-gui.exe, alacritty.exe]
+cmd+c = ctrl+shift+c
+cmd+v = ctrl+shift+v
+cmd+t = ctrl+shift+t
+cmd+w = ctrl+shift+w
+cmd+f = ctrl+shift+f
+
+[app: chrome.exe, msedge.exe, firefox.exe, brave.exe, whale.exe]
+cmd+lbracket = alt+left
+cmd+rbracket = alt+right
+
+[app: explorer.exe]
+cmd+backspace = delete
+cmd+up = alt+up
+cmd+down = enter
+cmd+i = alt+enter
+cmd+lbracket = alt+left
+cmd+rbracket = alt+right

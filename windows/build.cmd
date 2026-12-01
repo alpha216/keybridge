@@ -1,0 +1,9 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
+set REFS=/r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll
+if not exist bin mkdir bin
+"%CSC%" /nologo /codepage:65001 /optimize /target:winexe /out:bin\KeyBridge.exe /resource:keymap.txt,keymap.txt %REFS% src\*.cs || exit /b 1
+"%CSC%" /nologo /codepage:65001 /target:exe /out:bin\Tests.exe /main:Tests %REFS% src\*.cs tests\Tests.cs || exit /b 1
+echo Build OK: bin\KeyBridge.exe
