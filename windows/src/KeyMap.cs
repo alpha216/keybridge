@@ -23,6 +23,7 @@ namespace KeyBridge
         void Hangul();
         void Minimize();
         void Lock();
+        void ArrangeWindow(WindowAction action);
         string ForegroundExe();
     }
 
@@ -90,6 +91,7 @@ namespace KeyBridge
     {
         public bool PassShift;
         public string Action;                       // "@..." or null
+        public WindowAction WindowAction;
         public List<Chord> Chords = new List<Chord>();
     }
 
@@ -105,8 +107,18 @@ namespace KeyBridge
         // The one built into the program.
         public static string Default()
         {
-            using (System.IO.Stream s = typeof(KeyMap).Assembly.GetManifestResourceStream("keymap.txt"))
+            return ReadResource("keymap.txt");
+        }
+
+        static string ReadResource(string name)
+        {
+            using (System.IO.Stream s = typeof(KeyMap).Assembly.GetManifestResourceStream(name))
             using (System.IO.StreamReader r = new System.IO.StreamReader(s, System.Text.Encoding.UTF8)) return r.ReadToEnd();
+        }
+
+        static class BuiltIn
+        {
+            internal static readonly KeyMap Rectangle = Parse(ReadResource("rectangle-keymap.txt"));
         }
 
         public static KeyMap Parse(string text)
@@ -157,8 +169,9 @@ namespace KeyBridge
             if (!Keys.MacByName.TryGetValue(lp[lp.Length - 1].Trim(), out mac)) throw new FormatException("모르는 맥 키: " + left);
             if (right.StartsWith("@"))
             {
-                if (Array.IndexOf(Actions, right) < 0) throw new FormatException("모르는 동작: " + right);
-                rule.Action = right;
+                if (Array.IndexOf(Actions, right) >= 0) rule.Action = right;
+                else if (!WindowArrangement.TryParseAction(right, out rule.WindowAction))
+                    throw new FormatException("모르는 동작: " + right);
             }
             else
                 foreach (string part in right.Split(','))
@@ -193,7 +206,7 @@ namespace KeyBridge
                 Rule r = FindIn(app, mods, mac);
                 if (r != null) return r;
             }
-            return FindIn(global, mods, mac);
+            return FindIn(global, mods, mac) ?? FindIn(BuiltIn.Rectangle.global, mods, mac);
         }
 
         static Rule FindIn(Dictionary<int, Rule> d, Mods mods, int mac)
@@ -217,6 +230,7 @@ namespace KeyBridge
         public KeyMap Map;
         readonly HashSet<int> held = new HashSet<int>();      // Mac modifier key codes
         readonly Dictionary<int, Active> active = new Dictionary<int, Active>();
+        readonly HashSet<int> windowKeys = new HashSet<int>();
         readonly HashSet<int> buttons = new HashSet<int>();
         readonly HashSet<ushort> media = new HashSet<ushort>();
         Mods injected;
@@ -307,10 +321,12 @@ namespace KeyBridge
             if (Keys.ModOf(mac) != Mods.None) { Modifier(mac, down); return; }
             if (!down)
             {
+                windowKeys.Remove(mac);
                 ReleaseKey(mac);
                 if (!ChordActive()) Restore();
                 return;
             }
+            if (repeat && windowKeys.Contains(mac)) return;
 
             Mods h = Held();
             WinKey plain;
@@ -329,6 +345,15 @@ namespace KeyBridge
                 return;
             }
             if (rule.Action != null) { if (!repeat) Act(rule.Action, mac, h); return; }
+            if (rule.WindowAction != WindowAction.None)
+            {
+                if (!repeat)
+                {
+                    windowKeys.Add(mac);
+                    o.ArrangeWindow(rule.WindowAction);
+                }
+                return;
+            }
             Mods extra = rule.PassShift ? (h & Mods.Shift) : Mods.None;
             if (rule.Chords.Count == 1)
             {
@@ -445,7 +470,7 @@ namespace KeyBridge
             foreach (int c in new List<int>(active.Keys)) ReleaseKey(c);
             foreach (int b in new List<int>(buttons)) o.Button(b, false);
             foreach (ushort vk in new List<ushort>(media)) o.Media(vk, false);
-            buttons.Clear(); held.Clear(); media.Clear();
+            buttons.Clear(); held.Clear(); media.Clear(); windowKeys.Clear();
             appTab = false; capsDown = false;
             SetMods(Mods.None);
         }

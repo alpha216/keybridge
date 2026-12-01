@@ -43,6 +43,7 @@ static class Tests
         public void Media(ushort vk, bool d) { if (d) Down.Add("m" + vk); else Down.Remove("m" + vk); Add((d ? "+m" : "-m") + vk.ToString("x2")); }
         public void Minimize() { Add("minimize"); }
         public void Lock() { Add("lock"); }
+        public void ArrangeWindow(WindowAction action) { Add(action.ToString()); }
         public string ForegroundExe() { return Exe; }
         public Point Position() { return At; }
         public void MoveTo(Point p) { At = p; }
@@ -145,6 +146,30 @@ static class Tests
         m.Key(55, true, false, 0); m.Key(48, true, false, 0); m.Button(0, true);
         m.ReleaseAll();
         Eq("release all", 0, f.Down.Count);
+    }
+
+    static void WindowTests()
+    {
+        KeyMap oldMap = KeyMap.Parse("cmd+opt+left = ctrl+shift+tab");
+        Eq("Rectangle works with existing keymaps", "Left", Play(oldMap, "notepad.exe", "+ctrl +opt +left *left -opt *left -left -ctrl"));
+        Eq("Rectangle preserves Cmd Option Left", "+ctrl +shift +tab -tab -ctrl -shift",
+            Play(oldMap, "notepad.exe", "+cmd +opt +left -left -opt -cmd"));
+        Eq("previous display avoids the Mac return shortcut", "+shift PreviousDisplay -shift",
+            Play(oldMap, "notepad.exe", "+ctrl +opt +shift +left -left -shift -opt -ctrl"));
+        Eq("next display", "NextDisplay", Play(oldMap, "notepad.exe", "+ctrl +opt +cmd +right -right -cmd -opt -ctrl"));
+        Eq("restore uses Mac Delete", "Restore", Play(oldMap, "notepad.exe", "+ctrl +opt +backspace -backspace -opt -ctrl"));
+        KeyMap custom = KeyMap.Parse("[app: notepad.exe]\nctrl+opt+left = @window-center");
+        Eq("custom window action overrides Rectangle", "Center", Play(custom, "notepad.exe", "+ctrl +opt +left -left -opt -ctrl"));
+        Eq("custom window action is scoped", "Left", Play(custom, "explorer.exe", "+ctrl +opt +left -left -opt -ctrl"));
+        Eq("unknown window action rejected", 1, KeyMap.Parse("ctrl+opt+left = @window-unknown").Errors.Count);
+
+        Rectangle work = new Rectangle(-1001, 40, 1001, 751);
+        Rectangle window = new Rectangle(-501, 140, 300, 200);
+        Eq("left half work area", new Rectangle(-1001, 40, 500, 751), WindowArrangement.Target(WindowAction.Left, window, work));
+        Eq("bottom-right includes odd pixels", new Rectangle(-501, 415, 501, 376), WindowArrangement.Target(WindowAction.BottomRight, window, work));
+        Eq("max height preserves horizontal position", new Rectangle(-501, 40, 300, 751), WindowArrangement.Target(WindowAction.MaximizeHeight, window, work));
+        Rectangle portrait = new Rectangle(0, 0, 600, 900);
+        Eq("portrait thirds run vertically", new Rectangle(0, 600, 600, 300), WindowArrangement.Target(WindowAction.LastThird, window, portrait));
     }
 
     static void EdgeTests()
@@ -972,7 +997,7 @@ static class Tests
             Console.WriteLine(passed + " passed, " + failed + " failed");
             return failed == 0 ? 0 : 1;
         }
-        CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
+        CryptoTests(); MapTests(map); WindowTests(); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
         try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); }

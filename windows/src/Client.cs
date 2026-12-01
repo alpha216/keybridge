@@ -412,6 +412,7 @@ namespace KeyBridge
         static extern bool QueryFullProcessImageName(IntPtr h, int flags, StringBuilder name, ref int size);
 
         public Action Locked = delegate { };
+        readonly WindowArrangement windows = new WindowArrangement();
 
         static void SendOne(INPUT i) { InputDesktop.Attach(); SendInput(1, new INPUT[] { i }, Marshal.SizeOf(typeof(INPUT))); }
 
@@ -481,6 +482,12 @@ namespace KeyBridge
         public void Minimize()
         {
             PostMessage(GetForegroundWindow(), 0x112, (IntPtr)0xF020, IntPtr.Zero);
+        }
+
+        public void ArrangeWindow(WindowAction action)
+        {
+            InputDesktop.Attach();
+            windows.Apply(GetForegroundWindow(), action);
         }
 
         public void Lock()

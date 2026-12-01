@@ -1,0 +1,25 @@
+# Rectangle Recommended Shortcuts
+# ctrl+opt+cmd+left returns to the Mac in KeyBridge.
+[global]
+ctrl+opt+left = @window-left
+ctrl+opt+right = @window-right
+ctrl+opt+up = @window-top
+ctrl+opt+down = @window-bottom
+ctrl+opt+u = @window-top-left
+ctrl+opt+i = @window-top-right
+ctrl+opt+j = @window-bottom-left
+ctrl+opt+k = @window-bottom-right
+ctrl+opt+enter = @window-maximize
+ctrl+opt+shift+up = @window-maximize-height
+ctrl+opt+backspace = @window-restore
+ctrl+opt+c = @window-center
+ctrl+opt+equal = @window-larger
+ctrl+opt+minus = @window-smaller
+ctrl+opt+d = @window-first-third
+ctrl+opt+f = @window-center-third
+ctrl+opt+g = @window-last-third
+ctrl+opt+e = @window-first-two-thirds
+ctrl+opt+r = @window-center-two-thirds
+ctrl+opt+t = @window-last-two-thirds
+ctrl+opt+shift+left = @window-previous-display
+ctrl+opt+cmd+right = @window-next-display
