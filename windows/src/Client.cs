@@ -104,6 +104,10 @@ namespace KeyBridge
         public Action<FileLink> FilesConnecting = delegate { };
         public Action LeftWindows = delegate { };        // the pointer went to the Mac; called while locked
         FileLink files;
+        public ITouchpad Touchpad;                       // null: no trackpad gestures
+        readonly TouchState touch = new TouchState();
+        bool touching, padOpen;                          // the Mac was told; the device works right now
+        long padRetry;
         double restX, restY;
 
         public Client(IOutput output, IPointer p, KeyMap map)
@@ -173,11 +177,13 @@ namespace KeyBridge
                     link.Start();
                 }
                 Status("연결됨: " + host);
+                lock (gate) touching = padOpen = Touchpad != null && Touchpad.Open();
+                if (touching) ch.Send(Msg.Make(Msg.TouchReady));
                 while (!stop) Handle(ch.Receive());
             }
             finally
             {
-                lock (gate) { channel = null; tcp = null; active = false; mapper.ReleaseAll(); files = null; }
+                lock (gate) { channel = null; tcp = null; active = false; mapper.ReleaseAll(); files = null; touching = padOpen = false; touch.Clear(); if (Touchpad != null) Touchpad.Close(); }
                 if (link != null) link.Stop();
                 c.Close();
                 if (ch != null) ch.Dispose();
@@ -209,8 +215,30 @@ namespace KeyBridge
         {
             active = false;
             mapper.ReleaseAll();
+            LiftFingers();
             channel.Send(Msg.Make(Msg.Return, Msg.U32(epoch), Msg.U16(frac)));
             LeftWindows();
+        }
+
+        void LiftFingers() { Inject(new System.Collections.Generic.List<int[]>(), 0); }
+
+        void Inject(System.Collections.Generic.List<int[]> contacts, uint time)
+        {
+            if (!touching) return;
+            if (!padOpen)
+            {
+                long now = clock.ElapsedMilliseconds;
+                if (contacts.Count == 0 || now < padRetry) return;
+                padRetry = now + 1000;
+                padOpen = Touchpad.Open();
+                if (!padOpen) return;
+            }
+            TouchContact[] frame = touch.Update(contacts);
+            if (frame.Length == 0 || Touchpad.Inject(frame, touch.Time(time))) return;
+            // For example while a lock screen is up. Start over with a clean device.
+            touch.Clear();
+            padOpen = Touchpad.Open();
+            padRetry = clock.ElapsedMilliseconds + 1000;
         }
 
         void Handle(byte[] m)
@@ -224,6 +252,7 @@ namespace KeyBridge
                     case Msg.Ping: channel.Send(Msg.Make(Msg.Pong)); return;
                     case Msg.Enter:
                         mapper.ReleaseAll();
+                        LiftFingers();
                         epoch = Msg.GetU32(m, 1);
                         edge = m[5];
                         pos = Edges.EntryPoint(pointer.Screens(), edge, Msg.GetU16(m, 6));
@@ -234,6 +263,7 @@ namespace KeyBridge
                         bool was = active;
                         active = false;
                         mapper.ReleaseAll();
+                        LiftFingers();
                         if (was) LeftWindows();
                         return;
                 }
@@ -242,6 +272,11 @@ namespace KeyBridge
                 {
                     case Msg.Move: Move(Msg.GetI16(m, 1), Msg.GetI16(m, 3), now); break;
                     case Msg.Button: mapper.Button(m[1], m[2] != 0); break;
+                    case Msg.Touch:
+                        uint time;
+                        System.Collections.Generic.List<int[]> contacts = TouchState.Parse(m, out time);
+                        if (contacts != null) Inject(contacts, time);
+                        break;
                     case Msg.Wheel: mapper.Wheel(Msg.GetI16(m, 1), Msg.GetI16(m, 3)); break;
                     case Msg.Key: mapper.Key(Msg.GetU16(m, 1), m[3] != 0, m[4] != 0, now); break;
                 }

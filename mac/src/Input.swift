@@ -102,6 +102,18 @@ final class InputController {
     private var localButtons = Set<Int>(), remoteButtons = Set<Int>()
     private var scrollX = 0.0, scrollY = 0.0
     private var moveX = 0.0, moveY = 0.0
+    private let touch = TouchReader()
+    private let filter = TouchFilter()
+    private var dropScroll = false
+    // Rotate, begin, end, gesture, Mission Control and spaces, swipe, smart zoom, pressure. Partly undocumented.
+    private static let gestures: Set<UInt32> = [18, 19, 20, 29, 30, 31, 32, 34]
+    private static let touchOff = "touchOff"
+
+    var touchReady = false { didSet { updateTouch() } }          // Windows can take trackpad gestures
+    var touchEnabled: Bool {
+        get { !UserDefaults.standard.bool(forKey: InputController.touchOff) }
+        set { UserDefaults.standard.set(!newValue, forKey: InputController.touchOff); updateTouch() }
+    }
 
     var onChange: (() -> Void)?
     var onEnter: (() -> Void)?
@@ -120,7 +132,8 @@ final class InputController {
                                     .rightMouseDown, .rightMouseUp, .rightMouseDragged,
                                     .otherMouseDown, .otherMouseUp, .otherMouseDragged,
                                     .scrollWheel, .keyDown, .keyUp, .flagsChanged]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+        var mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
+        for t in InputController.gestures { mask |= CGEventMask(1) << CGEventMask(t) }
         let callback: CGEventTapCallBack = { _, type, event, info in
             guard let info = info else { return Unmanaged.passUnretained(event) }
             let me = Unmanaged<InputController>.fromOpaque(info).takeUnretainedValue()
@@ -163,12 +176,14 @@ final class InputController {
         CGAssociateMouseAndMouseCursorPosition(0)
         onChange?()
         onEnter?()
+        DispatchQueue.main.async { [weak self] in self?.updateTouch() }     // not inside the event tap
     }
 
     // Safe to call at any time.
     func leave(frac: Double = 0.5) {
         guard remote else { return }
         remote = false
+        updateTouch()
         server.send(Msg.leave)
         caps.disable()
         var p = CGPoint(x: edgeDisplay.minX + frac * (edgeDisplay.width - 1), y: edgeDisplay.minY + frac * (edgeDisplay.height - 1))
@@ -183,6 +198,25 @@ final class InputController {
         CursorHider.set(false)
         onChange?()
     }
+
+    // Reads the trackpads only while Windows is being controlled.
+    private func updateTouch() {
+        let wanted = remote && touchReady && touchEnabled
+        if wanted == touch.active { return }
+        filter.reset()
+        dropScroll = false
+        if !wanted {
+            touch.stop()
+            if remote { server.send(Msg.touch, TouchMessage.encode([], at: now)) }
+            return
+        }
+        touch.start { [weak self] contacts in
+            guard let self = self, self.remote, self.touch.active, let out = self.filter.frame(contacts, at: self.now) else { return }
+            self.server.send(Msg.touch, TouchMessage.encode(out, at: self.now))
+        }
+    }
+
+    private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     func returned(_ body: Data) {
         let b = [UInt8](body)
@@ -210,6 +244,7 @@ final class InputController {
     // MARK: events. Returns true when the Mac must not see the event.
 
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
+        if InputController.gestures.contains(type.rawValue) { return remote && touch.active }
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -246,6 +281,7 @@ final class InputController {
             if !down { swallowed.remove(code) }
             if !down || again { return true }
         }
+        if down, remote, event.flags.isDisjoint(with: [.maskCommand, .maskControl]) { filter.keyDown(at: now) }
         if down && !again && hotkey(code, event) { swallowed.insert(code); return true }
         return route(code, down, again)
     }
@@ -288,6 +324,7 @@ final class InputController {
         if down {
             if remote {
                 remoteButtons.insert(n)
+                filter.buttonDown()
                 server.send(Msg.button, [UInt8(clamping: n), 1])
                 return true
             }
@@ -310,8 +347,10 @@ final class InputController {
             }
             return false
         }
-        moveX += event.getDoubleValueField(.mouseEventDeltaX)
-        moveY += event.getDoubleValueField(.mouseEventDeltaY)
+        let rawX = event.getDoubleValueField(.mouseEventDeltaX), rawY = event.getDoubleValueField(.mouseEventDeltaY)
+        filter.pointerMoved((rawX * rawX + rawY * rawY).squareRoot())
+        moveX += rawX
+        moveY += rawY
         let dx = Int(moveX), dy = Int(moveY)
         moveX -= Double(dx); moveY -= Double(dy)
         if dx != 0 || dy != 0 { server.send(Msg.move, Msg.i16(dx) + Msg.i16(dy)) }
@@ -320,6 +359,13 @@ final class InputController {
 
     private func scroll(_ event: CGEvent) -> Bool {
         guard remote else { return false }
+        if touch.active, event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
+            let phase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+            if phase == 1 || phase == 128 { dropScroll = filter.fingers >= 2 }       // began, may begin
+            if phase == 1, dropScroll { filter.scrollBegan() }
+            let phased = phase != 0 || event.getIntegerValueField(.scrollWheelEventMomentumPhase) != 0
+            if dropScroll && phased { return true }      // Windows scrolls from the contacts
+        }
         if event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0 {
             scrollY += event.getDoubleValueField(.scrollWheelEventPointDeltaAxis1) * 2
             scrollX -= event.getDoubleValueField(.scrollWheelEventPointDeltaAxis2) * 2

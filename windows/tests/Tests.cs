@@ -349,6 +349,130 @@ static class Tests
         l.Stop();
     }
 
+    sealed class FakePad : ITouchpad
+    {
+        public bool Works = true, Fail;
+        public int Opened, Closed;
+        public string Log = "";
+        public uint Last;
+        public bool Backwards;
+        public bool Open() { Opened++; return Works; }
+        public void Close() { Closed++; }
+        public bool Inject(TouchContact[] f, uint time)
+        {
+            if (Fail) { Fail = false; return false; }
+            if (time <= Last) Backwards = true;
+            Last = time;
+            string s = "";
+            foreach (TouchContact c in f) s += c.Slot + (c.Down ? "" : "^") + "@" + c.X + "," + c.Y + " ";
+            lock (this) Log += s.Trim() + ";";
+            return true;
+        }
+        public string Take() { lock (this) { string s = Log; Log = ""; return s; } }
+    }
+
+    static byte[] TouchMsg(uint time, params int[] v)
+    {
+        List<byte[]> p = new List<byte[]>();
+        p.Add(Msg.U32(time)); p.Add(Msg.U8(v.Length / 3));
+        for (int i = 0; i < v.Length; i += 3) p.Add(Kdf.Concat(Msg.U8(v[i]), Msg.U16(v[i + 1]), Msg.U16(v[i + 2])));
+        return Msg.Make(Msg.Touch, p.ToArray());
+    }
+
+    static void TouchTests(KeyMap map)
+    {
+        Eq("native layout", true, Touchpad.LayoutOk);
+        uint time;
+        // The same bytes are checked in mac/src/Touch.swift.
+        List<int[]> got = TouchState.Parse(Kdf.Concat(new byte[] { Msg.Touch }, Hex("000005dc020104d20000023e802cec")), out time);
+        Eq("golden time", 1500u, time);
+        Eq("golden contacts", "1,1234,0 2,16000,11500", string.Join(" ", got.ConvertAll(delegate(int[] c) { return c[0] + "," + c[1] + "," + c[2]; }).ToArray()));
+        Eq("too many refused", true, TouchState.Parse(TouchMsg(0, 1, 0, 0, 2, 0, 0, 3, 0, 0, 4, 0, 0, 5, 0, 0, 6, 0, 0), out time) == null);
+        Eq("same finger twice refused", true, TouchState.Parse(TouchMsg(0, 1, 0, 0, 1, 0, 0), out time) == null);
+        Eq("short refused", true, TouchState.Parse(new byte[] { Msg.Touch, 0, 0, 0, 0, 1 }, out time) == null);
+
+        TouchState s = new TouchState();
+        Eq("time moves forward", "10 11 20", s.Time(10) + " " + s.Time(5) + " " + s.Time(20));
+        s.Update(new List<int[]> { new int[] { 7, 1, 1 }, new int[] { 9, 2, 2 } });
+        TouchContact[] f = s.Update(new List<int[]> { new int[] { 9, 3, 3 }, new int[] { 4, 5, 5 } });
+        Eq("keeps slot, lifts, takes a fresh slot", "1True3 2True5 0False1", string.Join(" ", Array.ConvertAll(f, delegate(TouchContact c) { return c.Slot + "" + c.Down + c.X; })));
+        f = s.Update(new List<int[]> { new int[] { 9, 99999, 3 } });
+        Eq("clamped to the pad", Touchpad.Width - 1, f[0].X);
+        Eq("nothing to do", 0, new TouchState().Update(new List<int[]>()).Length);
+
+        const string code = "ABCDEFGHIJKLMNOPQRST";
+        TcpListener l = new TcpListener(IPAddress.Loopback, 0);
+        l.Start();
+        Fake fake = new Fake();
+        FakePad pad = new FakePad();
+        Client cl = new Client(fake, fake, map);
+        cl.Touchpad = pad;
+        cl.Start("127.0.0.1", ((IPEndPoint)l.LocalEndpoint).Port, code);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            t.ReceiveTimeout = 5000;
+            SecureChannel ch = SecureChannel.Accept(t.GetStream(), code);
+            ch.Receive();
+            ch.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
+            Eq("says it is ready", Msg.TouchReady, ch.Receive()[0]);
+            ch.Send(TouchMsg(1, 1, 10, 10, 2, 20, 20));       // not entered yet
+            ch.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(0)));
+            ch.Send(TouchMsg(2, 1, 100, 10, 2, 200, 20));
+            ch.Send(TouchMsg(3, 1, 110, 10, 2, 210, 20));
+            Wait("fingers move", delegate { return pad.Log == "0@100,10 1@200,20;0@110,10 1@210,20;"; });
+            pad.Take();
+            ch.Send(TouchMsg(4));
+            Wait("fingers lift", delegate { return pad.Log == "0^@110,10 1^@210,20;"; });
+            pad.Take();
+            ch.Send(TouchMsg(5, 1, 100, 10, 2, 200, 20));
+            ch.Send(Msg.Make(Msg.Leave));
+            Wait("leaving lifts them", delegate { return pad.Log.EndsWith("0^@100,10 1^@200,20;"); });
+            pad.Take();
+            ch.Send(Msg.Make(Msg.Enter, Msg.U32(2), Msg.U8(1), Msg.U16(0)));
+            ch.Send(TouchMsg(1, 1, 100, 10, 2, 200, 20));
+            Wait("second visit", delegate { return pad.Log.Length > 0; });
+            ch.Send(Msg.Make(Msg.Move, Msg.U16(-500 & 0xFFFF), Msg.U16(0)));
+            Eq("goes back", Msg.Return, ch.Receive()[0]);
+            Wait("going back lifts them", delegate { return pad.Log.EndsWith("^@200,20;"); });
+            pad.Take();
+            ch.Send(Msg.Make(Msg.Enter, Msg.U32(3), Msg.U8(1), Msg.U16(0)));
+            int opened = pad.Opened;
+            pad.Fail = true;
+            ch.Send(TouchMsg(9, 1, 100, 10, 2, 200, 20));
+            Wait("a failure opens a new device", delegate { return pad.Opened == opened + 1; });
+            ch.Send(TouchMsg(10, 1, 100, 10, 2, 200, 20));
+            Wait("and works again", delegate { return pad.Log == "0@100,10 1@200,20;"; });
+            pad.Take();
+            pad.Works = false; pad.Fail = true;
+            opened = pad.Opened;
+            ch.Send(TouchMsg(11, 1, 100, 10, 2, 200, 20));
+            Wait("device gone", delegate { return pad.Opened == opened + 1; });
+            pad.Works = true;
+            Thread.Sleep(1200);
+            ch.Send(TouchMsg(12, 1, 100, 10, 2, 200, 20));
+            Wait("comes back later by itself", delegate { return pad.Log == "0@100,10 1@200,20;"; });
+            Eq("time never went back", false, pad.Backwards);
+            pad.Works = false;
+        }
+        Wait("closed on disconnect", delegate { return pad.Closed > 0; });
+        using (TcpClient t = l.AcceptTcpClient())      // reconnects; this Windows cannot do it
+        {
+            SecureChannel ch = SecureChannel.Accept(t.GetStream(), code);
+            ch.Receive();
+            ch.Send(Msg.Make(Msg.HelloOk, Msg.U8(1)));
+            ch.Send(Msg.Make(Msg.Ping));
+            Eq("stays quiet when unsupported", Msg.Pong, ch.Receive()[0]);
+            pad.Take();
+            ch.Send(Msg.Make(Msg.Enter, Msg.U32(1), Msg.U8(1), Msg.U16(0)));
+            ch.Send(TouchMsg(2, 1, 100, 10, 2, 200, 20));
+            ch.Send(Msg.Make(Msg.Ping));
+            ch.Receive();
+            Eq("ignored when unsupported", "", pad.Take());
+        }
+        cl.Stop();
+        l.Stop();
+    }
+
     static void NetworkTests(KeyMap map)
     {
         const string code = "ABCDEFGHIJKLMNOPQRST";
@@ -439,7 +563,7 @@ static class Tests
         CryptoTests(); MapTests(map); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");

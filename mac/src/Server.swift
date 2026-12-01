@@ -7,6 +7,7 @@ enum Msg {
     static let button: UInt8 = 6, wheel: UInt8 = 7, key: UInt8 = 8, clip: UInt8 = 9
     static let ping: UInt8 = 10, pong: UInt8 = 11, ret: UInt8 = 12
     static let fileHello: UInt8 = 13, fileOk: UInt8 = 14
+    static let touchReady: UInt8 = 15, touch: UInt8 = 16
     static let fileOffer: UInt8 = 20, fileEntry: UInt8 = 21, fileData: UInt8 = 22, fileEnd: UInt8 = 23
     static let fileAbort: UInt8 = 24, fileStop: UInt8 = 25
     static let version: UInt8 = 1

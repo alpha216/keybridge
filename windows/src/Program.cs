@@ -192,6 +192,7 @@ namespace KeyBridge
             client = c;
             inj.Locked = delegate { c.ReturnToMac(); };
             c.MouseSpeed = settings.Speed;
+            c.Touchpad = new Touchpad();
             c.Status = delegate(string s) { Ui(delegate { if (client == c) SetStatus(s); }); };
             c.ClipReceived = delegate(string s) { Ui(delegate { SetClip(s); }); };
             c.FileRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyBridge", "Received");

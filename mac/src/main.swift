@@ -105,10 +105,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         server.onChange = { [weak self] in self?.refresh() }
         server.onDisconnect = { [weak self] in
             self?.input.leave()
+            self?.input.touchReady = false
             self?.files.detach()
         }
         server.onMessage = { [weak self] type, body in
             if type == Msg.ret { self?.input.returned(body) }
+            if type == Msg.touchReady { self?.input.touchReady = true }
             if type == Msg.clip { self?.clipboard.receive(String(decoding: body, as: UTF8.self)) }
         }
         input.onChange = { [weak self] in self?.refresh() }
@@ -213,6 +215,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .failed: action("업데이트를 확인하지 못했습니다. 다시 확인", #selector(checkUpdate))
         case .unknown: action("업데이트 확인", #selector(checkUpdate))
         }
+        if TouchReader.supported {
+            let touch = NSMenuItem(title: "트랙패드 제스처를 Windows로 보내기", action: #selector(toggleTouch), keyEquivalent: "")
+            touch.target = self
+            touch.state = input.touchEnabled ? .on : .off
+            menu.addItem(touch)
+            if server.peer != nil, !input.touchReady { info("이 Windows는 트랙패드 제스처를 지원하지 않습니다") }
+        }
         let login = NSMenuItem(title: "로그인할 때 자동으로 실행", action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
         login.state = LoginItem.isOn ? .on : .off
@@ -261,6 +270,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
     }
 
+    @objc private func toggleTouch() { input.touchEnabled.toggle() }
+
     @objc private func cancelFiles() { files.cancel() }
 
     @objc private func checkUpdate() { updater.check() }
@@ -281,7 +292,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run()].allSatisfy { $0 }
+    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }
