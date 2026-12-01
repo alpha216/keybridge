@@ -936,7 +936,7 @@ static class Tests
     }
 
     // Shows the real windows. With KB_UI_DIR set it also saves pictures of them.
-    static void WindowTests()
+    static void DialogTests()
     {
         string problem = null;
         Thread t = new Thread(delegate ()
@@ -1096,7 +1096,7 @@ static class Tests
         CryptoTests(); MapTests(map); WindowTests(); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); WindowTests(); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); DialogTests(); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");
