@@ -160,8 +160,8 @@ namespace KeyBridge
             yes.Click += delegate { yes.Enabled = false; yes.Text = "맥에서 허용을 기다리는 중"; confirm(); };
             t.Controls.Add(yes);
             t.Controls.Add(b);
-            ActiveControl = b;                       // Enter must not confirm by accident
             Controls.Add(t);
+            ActiveControl = b;                       // Enter must not confirm by accident; only once it is in the window
             FormClosed += delegate { if (cancel != null) cancel(); };
         }
 
