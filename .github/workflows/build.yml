@@ -23,9 +23,10 @@ jobs:
           Get-Content err.txt
           if ($p.ExitCode) { exit 1 }
           Start-Sleep 6
-          Get-CimInstance Win32_Process -Filter "Name='KeyBridge.exe'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $((Invoke-CimMethod $_ GetOwner).User) $($_.CommandLine)" }
+          Get-CimInstance Win32_Process -Filter "Name='KeyBridge.exe'" | ForEach-Object { "$($_.ProcessId) session $($_.SessionId) $((Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User) $($_.CommandLine)" }
           icacls "$env:ProgramFiles\KeyBridge\data"
           sc.exe qc KeyBridge
+          Get-ChildItem "$env:ProgramFiles\KeyBridge" -Recurse | ForEach-Object { "$($_.FullName) $($_.Length)" }
           & windows/bin/Tests.exe windows/keymap.txt service
           $tests = $LASTEXITCODE
           $p = Start-Process -Wait -PassThru windows/bin/KeyBridge.exe '--uninstall','--quiet' -RedirectStandardError err.txt

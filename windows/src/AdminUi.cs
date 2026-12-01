@@ -98,12 +98,12 @@ namespace KeyBridge
             {
                 byte type = m[0];
                 string s = FramedPipe.Text(m);
-                Ui(delegate { Handle(type, s); });
+                Ui(delegate { Got(type, s); });
             }
             Ui(delegate { if (number != null) number.Close(); Close(); });
         }
 
-        void Handle(byte type, string s)
+        void Got(byte type, string s)
         {
             if (type == PipeMsg.Status)
             {
