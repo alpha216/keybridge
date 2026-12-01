@@ -16,6 +16,14 @@ jobs:
         shell: cmd
       - run: .\windows\bin\Tests.exe .\windows\keymap.txt
         shell: cmd
+        env:
+          KB_UI_DIR: ui
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-ui
+          path: ui
+          if-no-files-found: ignore
       - name: Install as a service, test it, remove it
         shell: pwsh
         run: |

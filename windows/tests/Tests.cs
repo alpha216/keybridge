@@ -923,6 +923,76 @@ static class Tests
         using (System.Diagnostics.Process p = System.Diagnostics.Process.Start(a)) { p.WaitForExit(10000); Eq("agent refuses to run as a user", 5, p.HasExited ? p.ExitCode : -1); }
     }
 
+    static System.Windows.Forms.Button FindButton(System.Windows.Forms.Control c, string text)
+    {
+        foreach (System.Windows.Forms.Control x in c.Controls)
+        {
+            System.Windows.Forms.Button b = x as System.Windows.Forms.Button;
+            if (b != null && b.Text == text) return b;
+            b = FindButton(x, text);
+            if (b != null) return b;
+        }
+        return null;
+    }
+
+    // Shows the real windows. With KB_UI_DIR set it also saves pictures of them.
+    static void WindowTests()
+    {
+        string problem = null;
+        Thread t = new Thread(delegate ()
+        {
+            try
+            {
+                System.Windows.Forms.Application.EnableVisualStyles();
+                int confirms = 0, cancels = 0;
+                NumberForm n = new NumberForm("123 456", delegate { confirms++; }, delegate { cancels++; });
+                n.Show();
+                System.Windows.Forms.Application.DoEvents();
+                System.Windows.Forms.Button yes = FindButton(n, "번호가 같음, 확인"), no = FindButton(n, "취소");
+                Eq("number window has both buttons", true, yes != null && no != null);
+                foreach (System.Windows.Forms.Button b in new System.Windows.Forms.Button[] { yes, no })
+                {
+                    Rectangle r = n.RectangleToClient(b.RectangleToScreen(b.ClientRectangle));
+                    Eq("button can be seen: " + b.Text, true, b.Visible && b.Enabled && r.Width > 20 && n.ClientRectangle.Contains(r));
+                }
+                Eq("Enter does not confirm", true, n.ActiveControl == no);
+                Save(n, "number");
+                yes.PerformClick();
+                Eq("confirm is reported", 1, confirms);
+                Eq("and cannot be pressed twice", false, yes.Enabled);
+                no.PerformClick();
+                System.Windows.Forms.Application.DoEvents();
+                Eq("cancel is reported", 1, cancels);
+                Eq("and closes the window", false, n.Visible);
+
+                SettingsForm s = new SettingsForm(new Settings(), false);
+                s.Show();
+                System.Windows.Forms.Application.DoEvents();
+                System.Windows.Forms.Button go = FindButton(s, "연결");
+                Eq("settings window has its button", true, go != null && go.Visible);
+                Save(s, "settings");
+                s.Close();
+            }
+            catch (Exception e) { problem = e.ToString(); }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        if (!t.Join(30000)) problem = "the windows hang";
+        Eq("windows open", null, problem);
+    }
+
+    static void Save(System.Windows.Forms.Form f, string name)
+    {
+        string dir = Environment.GetEnvironmentVariable("KB_UI_DIR");
+        if (string.IsNullOrEmpty(dir)) return;
+        Directory.CreateDirectory(dir);
+        using (Bitmap b = new Bitmap(f.Width, f.Height))
+        {
+            f.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+            b.Save(Path.Combine(dir, name + ".png"), System.Drawing.Imaging.ImageFormat.Png);
+        }
+    }
+
     static void NetworkTests(KeyMap map)
     {
         const string code = "ABCDEFGHIJKLMNOPQRST";
@@ -1026,7 +1096,7 @@ static class Tests
         CryptoTests(); MapTests(map); WindowTests(); EdgeTests(); NetworkTests(map);
         string work = Path.Combine(Path.GetTempPath(), "kbtest" + Guid.NewGuid().ToString("N").Substring(0, 8));
         Directory.CreateDirectory(work);
-        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); }
+        try { FileTests(work); FileNetworkTests(map, work); TouchTests(map); UpdateTests(work); PairTests(map); PipeTests(work); WindowTests(); }
         finally { try { Directory.Delete(work, true); } catch (IOException) { } }
         if (args.Length > 1 && args[1] == "real") RealTests();
         Console.WriteLine(passed + " passed, " + failed + " failed");
