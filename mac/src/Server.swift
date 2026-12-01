@@ -37,10 +37,14 @@ final class Peer {
     private(set) var lastReceived = Date()
     private var closed = false
     private var handedOver = false, asking = false
+    let address: String
+    let acceptedAt: TimeInterval
+    var waitingForApproval: Bool { asking }
     let attempt = UUID()
     private var pairing: (commit: Data, key: P256.KeyAgreement.PrivateKey, reply: Data)?
     private var number = ""
     private(set) var deviceId: Data?
+    private var approvedKey: Data?
     // Ties a file connection to this one.
     let token = Data((0..<16).map { _ in UInt8.random(in: 0...255) })
 
@@ -50,10 +54,19 @@ final class Peer {
     var onMessage: ((UInt8, Data) -> Void)?
     var onClose: (() -> Void)?
 
-    init(_ connection: NWConnection, code: String, keyFor: @escaping (Data) -> Data?) {
+    init(_ connection: NWConnection, code: String, address: String, acceptedAt: TimeInterval,
+         keyFor: @escaping (Data) -> Data?) {
         self.connection = connection
         self.code = code
+        self.address = address
+        self.acceptedAt = acceptedAt
         self.keyFor = keyFor
+    }
+
+    var authorized: Bool {
+        guard let id = deviceId else { return true }    // legacy shared code
+        guard let key = approvedKey else { return false }
+        return keyFor(id) == key
     }
 
     func start() {
@@ -139,6 +152,7 @@ final class Peer {
                 return false
             }
             deviceId = id
+            approvedKey = key
             try handshake(hello, "KBR2", key)
         case "KBRP":
             guard let commit = take(Pairing.commitLength) else { return false }
@@ -161,8 +175,6 @@ final class Peer {
     private func ask(_ body: Data) {
         guard !asking, body.count >= 1 + Peer.idLength, body[0] == Msg.version else { close(); return }
         asking = true
-        var address = "?"
-        if case .hostPort(let host, _) = connection.endpoint { address = String("\(host)".split(separator: "%")[0]) }
         let id = body.subdata(in: 1..<1 + Peer.idLength)
         deviceId = id
         onPair?(PairRequest(token: attempt, id: id, name: Pairing.clean(String(decoding: body.dropFirst(1 + Peer.idLength), as: UTF8.self)),
@@ -193,6 +205,7 @@ final class Peer {
                 if type == Msg.pairHello { ask(body) }
                 return
             }
+            guard authorized else { close(); return }
             if type == Msg.fileHello, body.count == 17, body[0] == Msg.version, let keys = keys {
                 let ch = FileChannel(connection, keys: keys, rx: rx, tx: tx, buffer: buffer)
                 handedOver = onFiles?(body.subdata(in: 1..<17), ch) ?? false
@@ -220,9 +233,45 @@ final class Peer {
     }
 }
 
+struct ConnectionLimits {
+    static let pending = 16
+    private static let perAddress = 2
+    private static let attemptsPerWindow = 12
+    private static let window: TimeInterval = 5
+    private static let sources = 256
+    private var attempts: [String: (start: TimeInterval, count: Int)] = [:]
+
+    mutating func admits(_ address: String, pendingAtAddress: Int, now: TimeInterval) -> Bool {
+        if let prior = attempts[address], now - prior.start < Self.window {
+            guard prior.count < Self.attemptsPerWindow else { return false }
+            attempts[address] = (prior.start, prior.count + 1)
+        } else {
+            if attempts[address] == nil, attempts.count >= Self.sources,
+               let oldest = attempts.min(by: { $0.value.start < $1.value.start })?.key {
+                attempts.removeValue(forKey: oldest)
+            }
+            attempts[address] = (now, 1)
+        }
+        return pendingAtAddress < Self.perAddress
+    }
+
+    static func selfTest() -> Bool {
+        var limits = Self()
+        guard limits.admits("a", pendingAtAddress: 1, now: 0),
+              !limits.admits("a", pendingAtAddress: 2, now: 0) else { return false }
+        for _ in 0..<10 {
+            guard limits.admits("a", pendingAtAddress: 0, now: 0) else { return false }
+        }
+        return !limits.admits("a", pendingAtAddress: 0, now: 1)
+            && limits.admits("b", pendingAtAddress: 0, now: 1)
+            && limits.admits("a", pendingAtAddress: 0, now: 5)
+    }
+}
+
 final class Server {
     private var listener: NWListener?
     private var pending: [ObjectIdentifier: Peer] = [:]
+    private var limits = ConnectionLimits()
     private(set) var peer: Peer?
     private(set) var problem: String?
 
@@ -255,8 +304,24 @@ final class Server {
     }
 
     private func accept(_ c: NWConnection, _ code: String) {
-        guard pending.count < 4 else { c.cancel(); return }
-        let p = Peer(c, code: code) { [weak self] id in self?.devices.key(id) }
+        let address: String
+        if case .hostPort(let host, _) = c.endpoint {
+            address = String(describing: host).split(separator: "%").first.map { String($0) } ?? "?"
+        } else {
+            address = "?"
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let atAddress = pending.values.filter { $0.address == address }.count
+        guard limits.admits(address, pendingAtAddress: atAddress, now: now) else { c.cancel(); return }
+        if pending.count >= ConnectionLimits.pending {
+            // Make room for another source without dismissing the user's approval prompt.
+            let stalled = pending.values.filter {
+                $0.address != address && !$0.waitingForApproval && now - $0.acceptedAt >= 2
+            }.min(by: { $0.acceptedAt < $1.acceptedAt })
+            guard let stalled = stalled else { c.cancel(); return }
+            stalled.close()
+        }
+        let p = Peer(c, code: code, address: address, acceptedAt: now) { [weak self] id in self?.devices.key(id) }
         let id = ObjectIdentifier(p)
         pending[id] = p
         p.onReady = { [weak self, weak p] in
@@ -281,19 +346,26 @@ final class Server {
         p.onPair = { [weak self, weak p] r in
             guard let self = self, let p = p else { return }
             self.onPair?(PairRequest(token: r.token, id: r.id, name: r.name, address: r.address, number: r.number) { refusal in
+                guard self.pending[id] === p else { return }
                 var refusal = refusal
                 if refusal == nil {
                     let key = Peer.random(32)
-                    if self.devices.add(r.id, name: r.name, key: key) { p.newKey = key } else { refusal = .denied }
+                    if self.devices.add(r.id, name: r.name, key: key) {
+                        self.closePeers(DeviceStore.hex(r.id), keeping: p)
+                        p.newKey = key
+                    } else {
+                        refusal = .denied
+                    }
                 }
                 r.answer(refusal)
             })
         }
-        p.onFiles = { [weak self] token, channel in
-            guard let self = self else { return false }
+        p.onFiles = { [weak self, weak p] token, channel in
+            guard let self = self, let p = p, let current = self.peer,
+                  current.token == token, current.deviceId == p.deviceId, current.authorized,
+                  let onFiles = self.onFiles else { return false }
             self.pending[id] = nil
-            guard let current = self.peer, current.token == token else { return false }
-            self.onFiles?(channel)
+            onFiles(channel)
             return true
         }
         p.onMessage = { [weak self, weak p] type, body in
@@ -306,8 +378,16 @@ final class Server {
     func send(_ type: UInt8, _ body: [UInt8] = []) { peer?.send(type, body) }
 
     // Takes back what the user allowed.
-    func forget(_ hex: String) {
-        devices.remove(hex)
+    func forget(_ hex: String) -> Bool {
+        let saved = devices.remove(hex)
+        closePeers(hex)
+        onChange?()
+        return saved
+    }
+
+    private func closePeers(_ hex: String, keeping approved: Peer? = nil) {
+        let matches = pending.values.filter { $0 !== approved && $0.deviceId.map(DeviceStore.hex) == hex }
+        for p in matches { p.close() }
         if let id = peer?.deviceId, DeviceStore.hex(id) == hex { peer?.close() }
     }
 }

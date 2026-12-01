@@ -43,6 +43,7 @@ struct PairedDevice: Codable, Equatable {
 final class DeviceStore {
     private let file: URL
     private(set) var devices: [String: PairedDevice] = [:]
+    private(set) var unsavedRemovals: [String: PairedDevice] = [:]
 
     init(_ file: URL) {
         self.file = file
@@ -57,16 +58,18 @@ final class DeviceStore {
 
     // false when it could not be stored; then nothing changed.
     func add(_ id: Data, name: String, key: Data) -> Bool {
+        let hex = DeviceStore.hex(id)
+        guard unsavedRemovals[hex] == nil else { return false }
         let before = devices
-        devices[DeviceStore.hex(id)] = PairedDevice(name: name, key: key, added: Date())
+        devices[hex] = PairedDevice(name: name, key: key, added: Date())
         if save() { return true }
         devices = before
         return false
     }
 
-    func remove(_ hex: String) {
-        devices[hex] = nil
-        _ = save()
+    func remove(_ hex: String) -> Bool {
+        if let removed = devices.removeValue(forKey: hex) { unsavedRemovals[hex] = removed }
+        return unsavedRemovals[hex] == nil || save()
     }
 
     private func save() -> Bool {
@@ -76,9 +79,12 @@ final class DeviceStore {
         try? FileManager.default.removeItem(at: temp)
         let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return false }
+        defer { try? FileManager.default.removeItem(at: temp) }
         let written = d.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
         guard Darwin.close(fd) == 0, written == d.count else { return false }
-        return rename(temp.path, file.path) == 0
+        guard rename(temp.path, file.path) == 0 else { return false }
+        unsavedRemovals.removeAll()
+        return true
     }
 }
 
@@ -193,8 +199,26 @@ enum PairingTests {
         check("add", s.add(id, name: "PC", key: key))
         check("kept", DeviceStore(file).key(id) == key)
         check("private", (try? FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) == 0o600)
-        s.remove(DeviceStore.hex(id))
+        check("removal saved", s.remove(DeviceStore.hex(id)))
         check("removed", DeviceStore(file).key(id) == nil)
+        let fm = FileManager.default
+        let folder = file.appendingPathExtension("folder")
+        let offline = folder.appendingPathExtension("offline")
+        defer { try? fm.removeItem(at: folder); try? fm.removeItem(at: offline) }
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            let stored = folder.appendingPathComponent("devices.json")
+            let store = DeviceStore(stored)
+            let hex = DeviceStore.hex(id)
+            check("device for removal retry", store.add(id, name: "PC", key: key))
+            try fm.moveItem(at: folder, to: offline)
+            check("failed deletion stays revoked in memory", !store.remove(hex) && store.key(id) == nil)
+            check("failed deletion can be retried", store.unsavedRemovals[hex] != nil)
+            check("failed deletion rejects reapproval", !store.add(id, name: "PC", key: key))
+            try fm.moveItem(at: offline, to: folder)
+            check("retry saves deletion", store.remove(hex) && store.unsavedRemovals.isEmpty)
+            check("retry persists across restart", DeviceStore(stored).key(id) == nil)
+        } catch { check("removal retry setup", false) }
         check("failing to store changes nothing", !DeviceStore(URL(fileURLWithPath: "/nonexistent/x")).add(id, name: "PC", key: key))
         return ok
     }

@@ -14,6 +14,7 @@ enum UpdateInstaller {
     static func install(_ version: String, over app: URL, installed: String, base: URL = releases,
                         requirement: SecRequirement? = ownRequirement()) throws {
         guard Updater.isNewer(version, than: installed) == true else { throw Problem(text: "더 새로운 버전이 아닙니다") }
+        guard let requirement = requirement else { throw Problem(text: "현재 앱의 서명자를 확인할 수 없습니다. 릴리스 페이지에서 업데이트를 받으세요.") }
         let from = base.appendingPathComponent("v" + version)
         let list = String(decoding: try get(from.appendingPathComponent(sums)), as: UTF8.self)
         guard let wanted = digest(of: archive, in: list) else { throw Problem(text: "릴리스에 검사값이 없습니다") }
@@ -38,7 +39,7 @@ enum UpdateInstaller {
         _ = try fm.replaceItemAt(app, withItemAt: fresh)
     }
 
-    static func check(_ app: URL, version: String, requirement: SecRequirement?) throws {
+    static func check(_ app: URL, version: String, requirement: SecRequirement) throws {
         guard let plist = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: plist, format: nil) as? [String: Any],
               info["CFBundleIdentifier"] as? String == "local.keybridge.server",
@@ -106,6 +107,15 @@ enum UpdateInstaller {
             ("not hex", digest(of: "a.zip", in: String(repeating: "zz", count: 32) + "  a.zip") == nil),
         ]
         for (name, ok) in checks where !ok { print("installer test failed: \(name)") }
-        return checks.allSatisfy { $0.1 }
+        let noSigner: Bool
+        do {
+            let missing = URL(fileURLWithPath: "/nonexistent/keybridge-update")
+            try install("9.0.0", over: missing, installed: "0.0.1", base: missing, requirement: nil)
+            noSigner = false
+        } catch {
+            noSigner = (error as? Problem)?.text.hasPrefix("현재 앱의 서명자를 확인할 수 없습니다.") == true
+        }
+        if !noSigner { print("installer test failed: unavailable signer") }
+        return noSigner && checks.allSatisfy { $0.1 }
     }
 }

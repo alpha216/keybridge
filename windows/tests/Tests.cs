@@ -281,6 +281,32 @@ static class Tests
         Eq("other folder kept", true, Directory.Exists(mine));
         Eq("recent folder kept", before + 1, Directory.GetDirectories(root).Length);
 
+        string quotaRoot = Path.Combine(work, "quota");
+        FileReceiver first = new FileReceiver(quotaRoot, 5), next = new FileReceiver(quotaRoot, 5);
+        Func<long, byte> quotaReason = delegate(long size)
+        {
+            try { next.Handle(Offer(size, 1)); return 0; }
+            catch (FileProblem problem) { return problem.Reason; }
+        };
+        try
+        {
+            first.Handle(Offer(3, 1));
+            Eq("active transfer reserves the receive directory", FileProblem.StorageLimit, quotaReason(1));
+            first.Reset();
+            Eq("cancellation releases the reservation", (byte)0, quotaReason(3));
+            next.Handle(Entry("stored", 3));
+            next.Handle(Msg.Make(Msg.FileData, Msg.U32(9), new byte[3]));
+            Eq("quota transfer finished", FileReceiver.Event.Finished, next.Handle(Msg.Make(Msg.FileEnd, Msg.U32(9))));
+            string stored = next.Result[0];
+            Eq("counts completed bytes against quota", FileProblem.StorageLimit, quotaReason(3));
+            Eq("can use remaining quota", (byte)0, quotaReason(2));
+            next.Reset();
+            Directory.SetLastWriteTimeUtc(Path.GetDirectoryName(stored), DateTime.UtcNow.AddDays(-8));
+            Eq("expired transfers free quota", (byte)0, quotaReason(5));
+            Eq("expired transfer removed", false, File.Exists(stored));
+        }
+        finally { first.Reset(); next.Reset(); }
+
         string huge = Path.Combine(work, "huge");
         using (FileStream f = File.Create(huge)) f.SetLength(FileLimit.Total + 1);
         byte reason = 0;

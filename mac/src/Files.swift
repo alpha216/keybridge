@@ -3,7 +3,7 @@ import Foundation
 
 // Must stay compatible with windows/src/Files.cs.
 enum FileReason: UInt8 {
-    case tooBig = 1, unreadable = 2, cancelled = 3, badData = 4, tooMany = 5
+    case tooBig = 1, unreadable = 2, cancelled = 3, badData = 4, tooMany = 5, storageLimit = 6
 
     var text: String {
         switch self {
@@ -11,6 +11,7 @@ enum FileReason: UInt8 {
         case .unreadable: return "파일을 읽지 못해 보내지 않았습니다"
         case .cancelled: return "파일 전송을 취소했습니다"
         case .badData: return "파일을 저장하지 못했습니다"
+        case .storageLimit: return "파일 수신 저장 공간 한도에 도달했습니다"
         case .tooMany: return "파일이 너무 많거나 경로가 길어 보내지 않았습니다"
         }
     }
@@ -23,6 +24,9 @@ struct FileProblem: Error {
 
 enum FileLimit {
     static let total: UInt64 = 2 << 30
+    static let received: UInt64 = 8 << 30
+    static let freeSpace: UInt64 = 1 << 30
+    static let receivedTransfers = 128
     static let entries = 20_000
     static let path = 1024
     static let chunk = 256 * 1024
@@ -122,7 +126,9 @@ final class FileReceiver {
     enum Event: Equatable { case none, started, finished([URL]), aborted(FileReason) }
 
     private let root: URL
+    private let storageLimit: UInt64
     private var folder: URL?
+    private var reservation: Int32 = -1
     private var count = 0, seen = 0
     private var fd: Int32 = -1
     private var left: UInt64 = 0, declared: UInt64 = 0
@@ -131,7 +137,10 @@ final class FileReceiver {
     private(set) var total: UInt64 = 0
     private(set) var got: UInt64 = 0
 
-    init(root: URL) { self.root = root }
+    init(root: URL, storageLimit: UInt64 = FileLimit.received) {
+        self.root = root
+        self.storageLimit = storageLimit
+    }
     deinit { reset() }
 
     // Drops an unfinished transfer and what it wrote.
@@ -142,6 +151,7 @@ final class FileReceiver {
     }
 
     private func clear() {
+        if reservation >= 0 { Darwin.close(reservation); reservation = -1 }
         folder = nil; id = nil; tops = []
         count = 0; seen = 0; left = 0; declared = 0; total = 0; got = 0
     }
@@ -178,9 +188,18 @@ final class FileReceiver {
         guard entries >= 1, entries <= UInt64(FileLimit.entries) else { throw FileProblem(.tooMany) }
         let f = root.appendingPathComponent(UUID().uuidString)
         do {
-            try FileManager.default.createDirectory(at: f, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-        } catch { throw FileProblem(.badData) }
+            let fm = FileManager.default
+            try fm.createDirectory(at: root, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            reservation = try Self.lock(root)
+            let folders = try Self.receivedFolders(root)
+            try checkSpace(size, folders: folders)
+            try fm.createDirectory(at: f, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch {
+            clear()
+            throw (error as? FileProblem) ?? FileProblem(.badData)
+        }
         folder = f; id = from; total = size; count = Int(entries)
     }
 
@@ -242,12 +261,64 @@ final class FileReceiver {
 
     // Only touches folders this class made.
     static func clean(_ root: URL) {
+        guard let reservation = try? lock(root) else { return }
+        defer { Darwin.close(reservation) }
+        _ = try? receivedFolders(root)
+    }
+
+    // Hold the lock until completion or cancellation so reconnecting receivers and other
+    // app processes cannot spend the same disk space or remove an active transfer.
+    private static func lock(_ root: URL) throws -> Int32 {
+        let path = root.appendingPathComponent(".receive.lock").path
+        let fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw FileProblem(.badData) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(fd)
+            throw FileProblem(.storageLimit)
+        }
+        return fd
+    }
+
+    private static func receivedFolders(_ root: URL) throws -> [URL] {
         let fm = FileManager.default
-        for name in (try? fm.contentsOfDirectory(atPath: root.path)) ?? [] where UUID(uuidString: name) != nil {
-            let url = root.appendingPathComponent(name)
-            guard let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
-                  Date().timeIntervalSince(date) > FileLimit.keep else { continue }
-            try? fm.removeItem(at: url)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        let urls = try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
+        let expiry = Date(timeIntervalSinceNow: -FileLimit.keep)
+        var kept: [URL] = []
+        for url in urls where UUID(uuidString: url.lastPathComponent) != nil {
+            let values = try url.resourceValues(forKeys: keys)
+            guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
+            if let modified = values.contentModificationDate, modified < expiry {
+                do { try fm.removeItem(at: url); continue } catch { /* count folders we could not remove */ }
+            }
+            kept.append(url)
+        }
+        return kept
+    }
+
+    private func checkSpace(_ size: UInt64, folders: [URL]) throws {
+        guard size <= storageLimit, folders.count < FileLimit.receivedTransfers else { throw FileProblem(.storageLimit) }
+        let volume = try FileManager.default.attributesOfFileSystem(forPath: root.path)
+        guard let free = volume[.systemFreeSize] as? NSNumber,
+              free.uint64Value >= FileLimit.freeSpace + size else { throw FileProblem(.storageLimit) }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        var remaining = storageLimit - size
+        for folder in folders {
+            var failed = false
+            let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys), errorHandler: { _, _ in
+                failed = true
+                return false
+            })
+            guard let entries = entries else { throw FileProblem(.badData) }
+            for case let item as URL in entries {
+                let values = try item.resourceValues(forKeys: keys)
+                if values.isSymbolicLink == true { entries.skipDescendants(); continue }
+                guard values.isRegularFile == true else { continue }
+                guard let bytes = values.fileSize, bytes >= 0 else { throw FileProblem(.badData) }
+                guard UInt64(bytes) <= remaining else { throw FileProblem(.storageLimit) }
+                remaining -= UInt64(bytes)
+            }
+            if failed { throw FileProblem(.badData) }
         }
     }
 }
@@ -339,6 +410,32 @@ enum FileTests {
         check("old folder removed", !fm.fileExists(atPath: old.path))
         check("other folder kept", fm.fileExists(atPath: mine.path))
         check("recent folder kept", (try? fm.contentsOfDirectory(atPath: root.path).count) == before + 1)
+
+        let quotaRoot = base.appendingPathComponent("quota")
+        let first = FileReceiver(root: quotaRoot, storageLimit: 5)
+        let next = FileReceiver(root: quotaRoot, storageLimit: 5)
+        func quotaRefuses(_ size: UInt64) -> Bool {
+            do { _ = try next.handle(Msg.fileOffer, offer(size, 1)); return false }
+            catch { return (error as? FileProblem)?.reason == .storageLimit }
+        }
+        do {
+            _ = try first.handle(Msg.fileOffer, offer(3, 1))
+            check("active transfer reserves the receive directory", quotaRefuses(1))
+            first.reset()
+            _ = try next.handle(Msg.fileOffer, offer(3, 1))
+            _ = try next.handle(Msg.fileEntry, entry("stored", 3))
+            _ = try next.handle(Msg.fileData, Data(Msg.u32(9) + [1, 2, 3]))
+            let saved = try next.handle(Msg.fileEnd, Data(Msg.u32(9)))
+            check("counts completed bytes against quota", quotaRefuses(3))
+            _ = try next.handle(Msg.fileOffer, offer(2, 1))
+            next.reset()
+            if case .finished(let urls) = saved {
+                try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -8 * 86_400)],
+                                     ofItemAtPath: urls[0].deletingLastPathComponent().path)
+                check("expired transfers free quota", !quotaRefuses(5))
+                next.reset()
+            } else { check("quota transfer finished", false) }
+        } catch { check("storage quota test", false) }
 
         let sparse = base.appendingPathComponent("huge")
         try? Data().write(to: sparse)

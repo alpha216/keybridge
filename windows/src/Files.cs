@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -11,13 +12,15 @@ namespace KeyBridge
     public static class FileLimit
     {
         public const long Total = 2L << 30;
+        public const long Received = 8L << 30, FreeSpace = 1L << 30;
+        public const int ReceivedTransfers = 128;
         public const int Entries = 20000, Path = 1024, Chunk = 256 * 1024;
         public static readonly TimeSpan Keep = TimeSpan.FromDays(7);
     }
 
     public sealed class FileProblem : Exception
     {
-        public const byte TooBig = 1, Unreadable = 2, Cancelled = 3, BadData = 4, TooMany = 5;
+        public const byte TooBig = 1, Unreadable = 2, Cancelled = 3, BadData = 4, TooMany = 5, StorageLimit = 6;
         public readonly byte Reason;
         public FileProblem(byte reason) { Reason = reason; }
 
@@ -29,6 +32,7 @@ namespace KeyBridge
                 case Unreadable: return "파일을 읽지 못해 보내지 않았습니다";
                 case Cancelled: return "파일 전송을 취소했습니다";
                 case TooMany: return "파일이 너무 많거나 경로가 길어 보내지 않았습니다";
+                case StorageLimit: return "파일 수신 저장 공간 한도에 도달했습니다";
                 default: return "파일을 저장하지 못했습니다";
             }
         }
@@ -174,8 +178,9 @@ namespace KeyBridge
         public enum Event { None, Started, Finished, Aborted }
 
         readonly string root;
+        readonly long storageLimit;
         string folder;
-        FileStream file;
+        FileStream file, reservation;
         long left, declared;
         int count, seen;
         List<string> tops = new List<string>();
@@ -187,15 +192,20 @@ namespace KeyBridge
         public string[] Result { get; private set; }
         public byte Reason { get; private set; }
 
-        public FileReceiver(string root) { this.root = Path.GetFullPath(root); }
+        public FileReceiver(string root) : this(root, FileLimit.Received) { }
+
+        internal FileReceiver(string root, long storageLimit)
+        {
+            this.root = Path.GetFullPath(root);
+            this.storageLimit = storageLimit;
+        }
 
         // Drops an unfinished transfer and what it wrote.
         public void Reset()
         {
             try { if (file != null) file.Dispose(); } catch (IOException) { }
-            string f = folder;
+            if (folder != null) Delete(folder);
             Clear();
-            if (f != null) Delete(f);
         }
 
         void Clear()
@@ -204,6 +214,7 @@ namespace KeyBridge
             left = declared = Total = Got = 0;
             count = seen = 0;
             tops = new List<string>();
+            if (reservation != null) { reservation.Dispose(); reservation = null; }
         }
 
         static void Delete(string dir)
@@ -256,8 +267,16 @@ namespace KeyBridge
             uint entries = Msg.GetU32(m, 13);
             if (size < 0 || size > FileLimit.Total) throw new FileProblem(FileProblem.TooBig);
             if (entries < 1 || entries > FileLimit.Entries) throw new FileProblem(FileProblem.TooMany);
-            folder = Path.Combine(root, Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(folder);
+            Directory.CreateDirectory(root);
+            reservation = LockStorage(root);
+            try
+            {
+                CheckSpace(size, ReceivedFolders(root));
+                string target = Path.Combine(root, Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(target);
+                folder = target;
+            }
+            catch { Clear(); throw; }
             Id = from; Total = size; count = (int)entries; Active = true;
         }
 
@@ -308,15 +327,72 @@ namespace KeyBridge
             f.Dispose();
         }
 
-        // Only touches folders this class made.
+        // Hold the lock through the transfer, including cleanup, across receivers and processes.
+        static FileStream LockStorage(string root)
+        {
+            try { return new FileStream(Path.Combine(root, ".receive.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException e)
+            {
+                if ((e.HResult & 0xffff) == 32) throw new FileProblem(FileProblem.StorageLimit);
+                throw;
+            }
+        }
+
         public static void Clean(string root)
         {
             if (!Directory.Exists(root)) return;
-            foreach (string d in Directory.GetDirectories(root))
+            try { using (LockStorage(root)) ReceivedFolders(root); }
+            catch (FileProblem) { }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        // Only touches folders this class made.
+        static List<string> ReceivedFolders(string root)
+        {
+            List<string> kept = new List<string>();
+            DateTime expiry = DateTime.UtcNow - FileLimit.Keep;
+            foreach (string d in Directory.EnumerateDirectories(root))
             {
                 Guid g;
-                if (Guid.TryParseExact(Path.GetFileName(d), "N", out g) &&
-                    DateTime.UtcNow - Directory.GetLastWriteTimeUtc(d) > FileLimit.Keep) Delete(d);
+                if (!Guid.TryParseExact(Path.GetFileName(d), "N", out g) ||
+                    (File.GetAttributes(d) & FileAttributes.ReparsePoint) != 0) continue;
+                if (Directory.GetLastWriteTimeUtc(d) < expiry)
+                {
+                    Delete(d);
+                    if (!Directory.Exists(d)) continue;
+                }
+                kept.Add(d);
+            }
+            return kept;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        static extern bool GetDiskFreeSpaceEx(string path, out ulong available, out ulong capacity, out ulong free);
+
+        void CheckSpace(long size, List<string> folders)
+        {
+            if (size > storageLimit || folders.Count >= FileLimit.ReceivedTransfers)
+                throw new FileProblem(FileProblem.StorageLimit);
+            ulong available, capacity, free;
+            string volumePath = root.EndsWith(Path.DirectorySeparatorChar.ToString()) ? root : root + Path.DirectorySeparatorChar;
+            if (!GetDiskFreeSpaceEx(volumePath, out available, out capacity, out free)) throw new FileProblem(FileProblem.BadData);
+            if (available < (ulong)(FileLimit.FreeSpace + size)) throw new FileProblem(FileProblem.StorageLimit);
+
+            long remaining = storageLimit - size;
+            Stack<string> pending = new Stack<string>(folders);
+            while (pending.Count > 0)
+            {
+                foreach (string entry in Directory.EnumerateFileSystemEntries(pending.Pop()))
+                {
+                    FileAttributes attributes = File.GetAttributes(entry);
+                    if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((attributes & FileAttributes.Directory) != 0) { pending.Push(entry); continue; }
+                    long bytes = new FileInfo(entry).Length;
+                    if (bytes > remaining) throw new FileProblem(FileProblem.StorageLimit);
+                    remaining -= bytes;
+                }
             }
         }
     }

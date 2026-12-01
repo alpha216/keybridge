@@ -147,7 +147,6 @@ final class FileShare {
             do {
                 switch try receiver.handle(type, body) {
                 case .started:
-                    FileReceiver.clean(root)
                     let id = receiver.id
                     self.main(ch) {
                         self.incoming = id; self.receivePercent = 0; self.message = nil

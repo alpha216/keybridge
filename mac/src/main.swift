@@ -214,11 +214,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         info("주소: \(ProcessInfo.processInfo.hostName)")
         for a in addresses() { info("주소: \(a)") }
         info("포트: \(config.port)")
-        if !server.devices.devices.isEmpty {
+        let unsaved = server.devices.unsavedRemovals
+        let devices = server.devices.devices.merging(unsaved) { active, _ in active }
+        if !devices.isEmpty {
             let allowed = NSMenuItem(title: "허용한 PC", action: nil, keyEquivalent: "")
             let sub = NSMenu()
-            for (hex, d) in server.devices.devices.sorted(by: { $0.value.name < $1.value.name }) {
-                let i = NSMenuItem(title: "\(d.name) 해제", action: #selector(forgetDevice(_:)), keyEquivalent: "")
+            for (hex, d) in devices.sorted(by: { $0.value.name < $1.value.name }) {
+                let title = unsaved[hex] == nil ? "\(d.name) 해제" : "\(d.name) 해제 저장 다시 시도"
+                let i = NSMenuItem(title: title, action: #selector(forgetDevice(_:)), keyEquivalent: "")
                 i.target = self
                 i.representedObject = hex
                 sub.addItem(i)
@@ -283,7 +286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func forgetDevice(_ sender: NSMenuItem) {
-        if let hex = sender.representedObject as? String { server.forget(hex) }
+        guard let hex = sender.representedObject as? String, !server.forget(hex) else { return }
+        let a = NSAlert()
+        a.messageText = "장치 해제를 저장하지 못했습니다."
+        a.informativeText = "현재 앱에서는 이 장치의 연결을 차단했습니다. 앱을 종료하기 전에 장치 메뉴에서 해제 저장을 다시 시도하세요."
+        NSApp.activate(ignoringOtherApps: true)
+        a.runModal()
     }
 
     @objc private func setEdge(_ sender: NSMenuItem) {
@@ -335,7 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--selftest") {
-    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run(), MediaTests.run(), UpdateInstaller.selfTest(), PairingTests.run()].allSatisfy { $0 }
+    let ok = [KBCrypto.selfTest(), Updater.selfTest(), FileTests.run(), TouchTests.run(), MediaTests.run(), UpdateInstaller.selfTest(),
+              PairingTests.run(), ConnectionLimits.selfTest()].allSatisfy { $0 }
     print(ok ? "selftest OK" : "selftest FAILED")
     exit(ok ? 0 : 1)
 }
