@@ -556,6 +556,11 @@ static class Tests
             Eq("asks with id and name", ToHex(Msg.Make(Msg.PairHello, Msg.U8(1), id, Encoding.UTF8.GetBytes("테스트 PC"))), ToHex(m));
             Wait("same number", delegate { return shown == Pairing.Pretty(number); });
             s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+            Wait("waits for this side", delegate { return status.Contains("확인을 눌러"); });
+            Thread.Sleep(400);
+            Eq("the Mac's yes is not enough", null, saved);
+            Eq("no connection yet", false, l.Pending());
+            c.ConfirmNumber();
             using (TcpClient t2 = l.AcceptTcpClient())
             {
                 Eq("key kept first", ToHex(key), ToHex(saved));
@@ -567,6 +572,53 @@ static class Tests
             }
             c.Stop();
         }
+
+        // Confirmed before the Mac answers.
+        saved = null;
+        c = fresh();
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            string number;
+            SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out number);
+            s.Receive();
+            c.ConfirmNumber();
+            s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+            Wait("either order", delegate { return saved != null; });
+            c.Stop();
+        }
+        while (l.Pending()) l.AcceptTcpClient().Close();
+
+        // Never confirmed here, as when a machine plays the Mac: nothing is kept.
+        saved = null;
+        c = fresh();
+        c.ConfirmMs = 300;
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            string number;
+            SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out number);
+            s.Receive();
+            s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+            Wait("gives up", delegate { return status.Contains("확인하지 않아"); });
+        }
+        Eq("nothing kept unconfirmed", null, saved);
+        Eq("and never connects", false, l.Pending());
+
+        // Cancelled here after the Mac said yes.
+        c = fresh();
+        c.Start("127.0.0.1", port, null, true);
+        using (TcpClient t = l.AcceptTcpClient())
+        {
+            string number;
+            SecureChannel s = SecureChannel.AcceptPair(t.GetStream(), out number);
+            s.Receive();
+            s.Send(Msg.Make(Msg.PairOk, Msg.U8(1), key));
+            Thread.Sleep(200);
+            c.Stop();
+            Thread.Sleep(300);
+        }
+        Eq("nothing kept when cancelled", null, saved);
 
         // With the key it does not ask at all.
         int before = shows;

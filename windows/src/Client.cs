@@ -113,6 +113,8 @@ namespace KeyBridge
         public byte[] DeviceId = new byte[16];
         public Action<byte[]> Paired = delegate { };         // the key to keep; called before it is used
         public Action<string> PairNumber = delegate { };     // to show; null when the question is over
+        volatile bool confirmed;
+        public int ConfirmMs = 60000;
 
         public Client(IOutput output, IPointer p, KeyMap map)
         {
@@ -166,6 +168,9 @@ namespace KeyBridge
             }
         }
 
+        // The user saw the same number on the Mac. Without this a machine that only pretends to be the Mac could allow itself.
+        public void ConfirmNumber() { confirmed = true; }
+
         // Asks the Mac's user. null when the answer is no; then the status says why.
         Credentials Ask(string host, int port)
         {
@@ -183,13 +188,18 @@ namespace KeyBridge
                 string number;
                 try { ch = SecureChannel.Pair(c.GetStream(), out number); }
                 catch (IOException) { throw new IOException("맥의 KeyBridge가 0.6.0 이상인지 확인하세요"); }
+                confirmed = false;
                 ch.Send(Msg.Make(Msg.PairHello, Msg.U8(Msg.Version), DeviceId, Encoding.UTF8.GetBytes(MachineName)));
                 c.ReceiveTimeout = 75000;                        // the Mac gives its user 60 s
                 PairNumber(Pairing.Pretty(number));
-                Status("맥에서 허용을 눌러 주세요. 확인 번호: " + Pairing.Pretty(number));
+                Status("양쪽 번호가 같으면 맥에서 허용, 이 PC에서 확인을 눌러 주세요: " + Pairing.Pretty(number));
                 byte[] m = ch.Receive();
                 if (m[0] == Msg.PairOk && m.Length == 34 && m[1] == Msg.Version)
                 {
+                    Status("맥에서 허용했습니다. 번호가 같으면 이 PC에서도 확인을 눌러 주세요");
+                    for (int i = 0; i < ConfirmMs / 50 && !confirmed && !stop; i++) Thread.Sleep(50);
+                    if (stop) return null;
+                    if (!confirmed) { Status("번호를 확인하지 않아 연결하지 않았습니다"); return null; }
                     byte[] key = new byte[32];
                     Buffer.BlockCopy(m, 2, key, 0, 32);
                     Paired(key);

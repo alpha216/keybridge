@@ -137,7 +137,7 @@ namespace KeyBridge
     // The number to compare with the one on the Mac.
     sealed class NumberForm : Form
     {
-        public NumberForm(string number, Action cancel)
+        public NumberForm(string number, Action confirm, Action cancel)
         {
             Text = "KeyBridge 연결";
             Font = new Font("Malgun Gothic", 10f);
@@ -149,12 +149,17 @@ namespace KeyBridge
             AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink;
             TableLayoutPanel t = new TableLayoutPanel();
             t.ColumnCount = 1; t.AutoSize = true; t.Padding = new Padding(16);
-            t.Controls.Add(Line("맥에 같은 번호가 보이면 맥에서 허용을 누르세요.", 10f));
+            t.Controls.Add(Line("맥에 같은 번호가 보일 때만 맥에서 허용, 여기서 확인을 누르세요.\n맥에 요청 창이 없거나 번호가 다르면 취소하세요.", 10f));
             t.Controls.Add(Line(number, 24f));
             Button b = new Button();
             b.Text = "취소"; b.AutoSize = true; b.Anchor = AnchorStyles.Right;
             b.Click += delegate { Close(); };
+            Button yes = new Button();
+            yes.Text = "번호가 같음, 확인"; yes.AutoSize = true; yes.Anchor = AnchorStyles.Right;
+            yes.Click += delegate { yes.Enabled = false; yes.Text = "맥에서 허용을 기다리는 중"; confirm(); };
+            t.Controls.Add(yes);
             t.Controls.Add(b);
+            ActiveControl = b;                       // Enter must not confirm by accident
             Controls.Add(t);
             FormClosed += delegate { if (cancel != null) cancel(); };
         }
@@ -261,7 +266,7 @@ namespace KeyBridge
             if (open != null) open.Close();
             if (number == null || client != c) return;
             NumberForm f = null;
-            f = new NumberForm(number, delegate
+            f = new NumberForm(number, c.ConfirmNumber, delegate
             {
                 if (numberForm != f) return;         // closed by us
                 numberForm = null;
